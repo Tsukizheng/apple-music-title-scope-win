@@ -1,17 +1,10 @@
-<h1 align="center">TitleScope for Windows</h1>
+<h1 align="center">TitleScope for Windows Apple Music</h1>
 
 <p align="center">
-  <strong>Windows 版 Apple Music 原地区标题增强独立插件</strong>
+  <strong>Windows 版 Apple Music 标题修正插件</strong>
 </p>
 
-<p align="center">
-  <a href="https://github.com/Tsukizheng/apple-music-title-scope-win/releases/latest"><img src="https://img.shields.io/github/v/release/Tsukizheng/apple-music-title-scope-win?style=flat-square&color=F45F6B" alt="Release" /></a>
-  <a href="https://github.com/Tsukizheng/apple-music-title-scope-win/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/Tsukizheng/apple-music-title-scope-win/build.yml?style=flat-square&label=build" alt="Build" /></a>
-  <img src="https://img.shields.io/badge/Windows-10%2F11%20x64-0078D4?style=flat-square&logo=windows&logoColor=white" alt="Windows 10/11 x64" />
-  <img src="https://img.shields.io/badge/Windhawk-Not%20Required-3DDC84?style=flat-square" alt="No Windhawk Required" />
-</p>
-
-无需安装 Windhawk，以独立原生插件的形式直接增强 Windows 版 Apple Music，自动将罗马音或中文译名的歌曲、艺人、专辑还原为原地区官方名称，并将设置项原生内嵌到 Apple Music 的 **「设置 → 常规」** 页面中。
+以独立原生插件的形式增强 Windows 版 Apple Music，自动将罗马音或中文译名的歌曲、艺人、专辑还原为原地区官方名称，并将设置项原生内嵌到 Apple Music 的 **「设置 → 常规」** 页面中。
 
 ## 效果对比
 
@@ -30,7 +23,7 @@
 </table>
 </div>
 
-### 歌单列表页（歌名 · 艺人 · 专辑三列同步还原）
+### 歌单列表页
 
 <div align="center">
 <table>
