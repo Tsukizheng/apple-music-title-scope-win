@@ -94,6 +94,11 @@ cmake --build build --config Release --parallel
 
 </details>
 
+## 已知限制
+
+* **自建资料库歌单**中部分云端曲目不暴露纯数字目录 `AdamId`，只能回退到目录文本搜索；首次滚动超大歌单时可能触发 Apple 搜索接口短暂限流（HTTP 429/403），Mod 会自动退避且不会将限流写入长负缓存，稍后重新浏览或进入专辑页即可自动补齐。
+* 适用版本：基于 Windows 版 Apple Music `1.1795.14598.0`（WinUI 3 / x64）实测通过。
+
 ## 致谢
 
 - 原地区解析策略源自 Android 端 [AM++](https://github.com/Zennmn/AM-plus-plus) 与 [title-scope-plugin](https://github.com/Tsukizheng/title-scope-plugin)。
