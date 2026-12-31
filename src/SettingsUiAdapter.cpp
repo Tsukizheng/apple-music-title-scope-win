@@ -16,6 +16,7 @@
 #include <winrt/Windows.Foundation.Collections.h>
 
 #include <atomic>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <thread>
