@@ -11,6 +11,7 @@
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
+#include <winrt/Microsoft.UI.Xaml.Input.h>
 #include <winrt/Microsoft.UI.Xaml.Media.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
@@ -413,7 +414,13 @@ void MountSettingsCardOnGeneralPage(const Xaml::DependencyObject& generalPage) {
     rootStack.Spacing(0.0);
 
     // Header row: Title + Status + Master Toggle + Native Chevron Button
+    Media::Brush transparentBrush = LookupThemeBrush(L"SubtleFillColorTransparentBrush");
+    if (!transparentBrush) {
+        transparentBrush = Media::SolidColorBrush{};
+    }
+
     Controls::Grid headerGrid;
+    headerGrid.Background(transparentBrush); // Required for WinUI hit-testing on blank header space
     headerGrid.Padding(Xaml::Thickness{16, 14, 12, 14});
     headerGrid.MinHeight(64.0);
     Controls::ColumnDefinition hc0;
@@ -460,6 +467,9 @@ void MountSettingsCardOnGeneralPage(const Xaml::DependencyObject& generalPage) {
             UpdateSettingAndReload([on](PluginSettings& s) { s.enableInAppUiRewrite = on; });
         }
     });
+    masterToggle.Tapped([](const auto&, const Xaml::Input::TappedRoutedEventArgs& e) {
+        e.Handled(true);
+    });
 
     Controls::FontIcon chevronIcon;
     chevronIcon.Glyph(L"\uE70D"); // ChevronDown
@@ -471,14 +481,13 @@ void MountSettingsCardOnGeneralPage(const Xaml::DependencyObject& generalPage) {
     expandBtn.Height(32.0);
     expandBtn.Padding(Xaml::Thickness{0, 0, 0, 0});
     expandBtn.BorderThickness(Xaml::Thickness{0, 0, 0, 0});
-    if (auto transparentBrush = LookupThemeBrush(L"SubtleFillColorTransparentBrush")) {
-        expandBtn.Background(transparentBrush);
-    } else {
-        expandBtn.Background(Media::SolidColorBrush{});
-    }
+    expandBtn.Background(transparentBrush);
     expandBtn.VerticalAlignment(Xaml::VerticalAlignment::Center);
     Automation::AutomationProperties::SetName(
         expandBtn, L10n(L"展开或收起 TitleScope 选项", L"Expand or collapse TitleScope options"));
+    expandBtn.Tapped([](const auto&, const Xaml::Input::TappedRoutedEventArgs& e) {
+        e.Handled(true);
+    });
 
     headerRight.Children().Append(masterToggle);
     headerRight.Children().Append(expandBtn);
@@ -495,11 +504,11 @@ void MountSettingsCardOnGeneralPage(const Xaml::DependencyObject& generalPage) {
     detailPanel.Visibility(Xaml::Visibility::Collapsed);
     detailPanel.Spacing(0.0);
 
-    // Wire expand/collapse chevron button
+    // Wire expand/collapse on both chevron button and entire header blank space
     auto weakDetail = winrt::make_weak(detailPanel);
     auto weakStatus = winrt::make_weak(statusText);
     auto weakChevron = winrt::make_weak(chevronIcon);
-    expandBtn.Click([weakDetail, weakStatus, weakChevron](const auto&, const auto&) {
+    auto toggleExpand = [weakDetail, weakStatus, weakChevron]() {
         auto detail = weakDetail.get();
         if (!detail) return;
         bool opening = detail.Visibility() == Xaml::Visibility::Collapsed;
@@ -510,6 +519,11 @@ void MountSettingsCardOnGeneralPage(const Xaml::DependencyObject& generalPage) {
         if (auto st = weakStatus.get()) {
             st.Text(FormatCacheSummary());
         }
+    };
+    expandBtn.Click([toggleExpand](const auto&, const auto&) { toggleExpand(); });
+    headerGrid.Tapped([toggleExpand](const auto&, const Xaml::Input::TappedRoutedEventArgs& e) {
+        e.Handled(true);
+        toggleExpand();
     });
 
     // Language whitelist toggles

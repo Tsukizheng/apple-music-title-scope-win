@@ -232,7 +232,9 @@ struct ScopeConfig {
     }
 
     static bool IsKanaChar(wchar_t c) {
-        return (c >= 0x3040 && c <= 0x30FF) || (c >= 0xFF65 && c <= 0xFF9F);
+        return (c >= 0x3041 && c <= 0x3096) ||  // Hiragana letters
+               (c >= 0x30A1 && c <= 0x30FA) ||  // Katakana letters (excludes U+30A0 and U+30FB middle dot)
+               (c >= 0xFF66 && c <= 0xFF9F);    // Halfwidth Katakana letters (excludes U+FF65 middle dot)
     }
 
     static bool IsHanChar(wchar_t c) {
@@ -1057,7 +1059,16 @@ struct TrackCache {
             while (std::getline(in, line)) {
                 auto tab = line.find('\t');
                 if (tab != std::string::npos) {
-                    artistLangs[Utf8ToWide(line.substr(0, tab))] = line.substr(tab + 1);
+                    std::wstring k = Utf8ToWide(line.substr(0, tab));
+                    std::string lang = line.substr(tab + 1);
+                    if (ScopeConfig::IsJapaneseLanguage(lang) &&
+                        ScopeConfig::ContainsForeignNameMiddot(k) &&
+                        ScopeConfig::ContainsHan(k) &&
+                        !ScopeConfig::ContainsKana(k)) {
+                        needPersistCleanup = true;
+                        continue;
+                    }
+                    artistLangs[std::move(k)] = std::move(lang);
                 }
             }
         }
@@ -1072,7 +1083,12 @@ struct TrackCache {
                 if (cols.size() >= 3) {
                     std::wstring k = Utf8ToWide(cols[0]);
                     std::wstring v = Utf8ToWide(cols[1]);
+                    bool pollutedMiddotJp = ScopeConfig::IsJapaneseLanguage(cols[2]) &&
+                                            ScopeConfig::ContainsForeignNameMiddot(k) &&
+                                            ScopeConfig::ContainsHan(k) &&
+                                            !ScopeConfig::ContainsKana(k);
                     if (!IsValidArtistAliasMapping(k, v) ||
+                        pollutedMiddotJp ||
                         (cols[2].rfind("en", 0) == 0 && ScopeConfig::ContainsCjkKanaOrHangul(k))) {
                         needPersistCleanup = true;
                         continue;
@@ -2078,9 +2094,17 @@ std::optional<ResolvedAlias> ResolveFromAccountSong(
         targetLang = cfg.InferAlbumOriginalLanguage(accountSong.genres, title, artist);
     }
     if (targetLang.empty() && cfg.allowJapanese && !ScopeConfig::ContainsCjkKanaOrHangul(accountSong.title)) {
+        bool hasNonJpIsrc = false;
+        if (accountSong.isrc.size() >= 2) {
+            std::string cc = ToLowerAscii(accountSong.isrc.substr(0, 2));
+            if (cc != "jp") hasNonJpIsrc = true;
+        }
+        bool hasForeignMiddotArtist = ScopeConfig::ContainsForeignNameMiddot(artist) &&
+                                      ScopeConfig::ContainsHan(artist) &&
+                                      !ScopeConfig::ContainsKana(artist);
         bool hasCnKr = false;
         for (const auto& g : accountSong.genres) if (ScopeConfig::IsChineseOrKoreanGenre(g)) hasCnKr = true;
-        if (!hasCnKr) targetLang = "ja-JP";
+        if (!hasCnKr && !hasNonJpIsrc && !hasForeignMiddotArtist) targetLang = "ja-JP";
     }
 
     if (targetLang.empty() || !cfg.IsLanguageAllowed(targetLang)) return std::nullopt;
