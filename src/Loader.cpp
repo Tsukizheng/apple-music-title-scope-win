@@ -7,6 +7,7 @@
 #include <tlhelp32.h>
 
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -16,23 +17,62 @@ constexpr wchar_t kTargetExe[] = L"AppleMusic.exe";
 constexpr wchar_t kDllName[] = L"title-scope.dll";
 constexpr wchar_t kPackagePrefix[] = L"AppleInc.AppleMusicWin_";
 
+std::string WideToUtf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    int len = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (len <= 0) return {};
+    std::string out(len, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), out.data(), len, nullptr, nullptr);
+    return out;
+}
+
+std::wstring GetLoaderLogPath() {
+    wchar_t buf[MAX_PATH] = {};
+    if (GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH) > 0) {
+        std::wstring dir = std::wstring(buf) + L"\\TitleScope";
+        CreateDirectoryW(dir.c_str(), nullptr);
+        return dir + L"\\loader.log";
+    }
+    return L"";
+}
+
 void LogLoader(const std::wstring& msg) {
-    std::wstring line = L"[TitleScope][Loader] " + msg + L"\n";
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    wchar_t ts[32] = {};
+    swprintf_s(ts, L"%02u:%02u:%02u.%03u ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+    std::wstring line = std::wstring(ts) + L"[TitleScope][Loader] " + msg + L"\n";
     OutputDebugStringW(line.c_str());
+
+    std::wstring logPath = GetLoaderLogPath();
+    if (!logPath.empty()) {
+        std::ofstream out(std::filesystem::path(logPath), std::ios::binary | std::ios::app);
+        if (out) {
+            std::string u8 = WideToUtf8(line);
+            out.write(u8.data(), static_cast<std::streamsize>(u8.size()));
+        }
+    }
 }
 
 bool EqualsIgnoreCase(const std::wstring& a, const std::wstring& b) {
     return _wcsicmp(a.c_str(), b.c_str()) == 0;
 }
 
-bool IsAppleMusicProcess(HANDLE hProc) {
+bool IsAppleMusicProcess(HANDLE hProc, std::wstring& outFamily) {
     UINT32 len = 0;
     LONG rc = GetPackageFamilyName(hProc, &len, nullptr);
-    if (rc != ERROR_INSUFFICIENT_BUFFER || len == 0) return false;
+    if (rc != ERROR_INSUFFICIENT_BUFFER || len == 0) {
+        outFamily = L"(err=" + std::to_wstring(rc) + L")";
+        return false;
+    }
     std::wstring family(len, L'\0');
     rc = GetPackageFamilyName(hProc, &len, family.data());
-    if (rc != ERROR_SUCCESS) return false;
+    if (rc != ERROR_SUCCESS) {
+        outFamily = L"(err2=" + std::to_wstring(rc) + L")";
+        return false;
+    }
     while (!family.empty() && family.back() == L'\0') family.pop_back();
+    outFamily = family;
     return family.rfind(kPackagePrefix, 0) == 0;
 }
 
@@ -86,7 +126,9 @@ bool InjectIntoProcess(DWORD pid, const std::wstring& dllPath) {
         return false;
     }
 
-    if (!IsAppleMusicProcess(hProc)) {
+    std::wstring family;
+    if (!IsAppleMusicProcess(hProc, family)) {
+        LogLoader(L"PID " + std::to_wstring(pid) + L" skipped, family=" + family);
         CloseHandle(hProc);
         return false;
     }
@@ -94,11 +136,13 @@ bool InjectIntoProcess(DWORD pid, const std::wstring& dllPath) {
     const SIZE_T bytes = (dllPath.size() + 1) * sizeof(wchar_t);
     void* remote = VirtualAllocEx(hProc, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (!remote) {
+        LogLoader(L"VirtualAllocEx failed, err=" + std::to_wstring(GetLastError()));
         CloseHandle(hProc);
         return false;
     }
 
     if (!WriteProcessMemory(hProc, remote, dllPath.c_str(), bytes, nullptr)) {
+        LogLoader(L"WriteProcessMemory failed, err=" + std::to_wstring(GetLastError()));
         VirtualFreeEx(hProc, remote, 0, MEM_RELEASE);
         CloseHandle(hProc);
         return false;
@@ -108,6 +152,7 @@ bool InjectIntoProcess(DWORD pid, const std::wstring& dllPath) {
         GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW"));
     HANDLE hThread = CreateRemoteThread(hProc, nullptr, 0, loadLibrary, remote, 0, nullptr);
     if (!hThread) {
+        LogLoader(L"CreateRemoteThread failed, err=" + std::to_wstring(GetLastError()));
         VirtualFreeEx(hProc, remote, 0, MEM_RELEASE);
         CloseHandle(hProc);
         return false;
@@ -126,7 +171,8 @@ bool InjectIntoProcess(DWORD pid, const std::wstring& dllPath) {
         LogLoader(L"Successfully injected into AppleMusic.exe PID " + std::to_wstring(pid));
         return true;
     }
-    LogLoader(L"LoadLibraryW failed in PID " + std::to_wstring(pid));
+    LogLoader(L"LoadLibraryW returned 0 (or timed out) in PID " + std::to_wstring(pid) +
+              L", wait=" + std::to_wstring(wait) + L", dll=" + dllPath);
     return false;
 }
 
@@ -140,7 +186,6 @@ std::wstring GetDllPathNextToSelf() {
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR lpCmdLine, int) {
-    // Prevent overlapping loader runs
     HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\TitleScopeAppleMusicLoaderMutex");
     if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
         CloseHandle(mutex);
@@ -148,6 +193,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR lpCmdLine, int) {
     }
 
     std::wstring dllPath = GetDllPathNextToSelf();
+    LogLoader(L"Loader started. dll=" + dllPath + L", args=" + (lpCmdLine ? lpCmdLine : L""));
+
     if (dllPath.empty() || !std::filesystem::exists(dllPath)) {
         LogLoader(L"Missing DLL: " + dllPath);
         if (mutex) CloseHandle(mutex);
@@ -155,7 +202,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR lpCmdLine, int) {
     }
 
     bool injectNow = lpCmdLine && wcsstr(lpCmdLine, L"--inject-now") != nullptr;
-    int maxAttempts = injectNow ? 3 : 30; // up to ~15s wait when triggered by EventID 201
+    int maxAttempts = injectNow ? 5 : 30;
 
     bool injectedAny = false;
     for (int attempt = 0; attempt < maxAttempts; ++attempt) {
@@ -167,6 +214,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR lpCmdLine, int) {
         }
         if (injectedAny) break;
         Sleep(500);
+    }
+
+    if (!injectedAny) {
+        LogLoader(L"No AppleMusic.exe injected after " + std::to_wstring(maxAttempts) + L" attempts.");
     }
 
     if (mutex) {

@@ -4,7 +4,7 @@
 
 - **客户端内 UI 原地修正**：播放栏、迷你播放器、歌单、专辑页、艺人页、推荐卡片与搜索结果实时还原原地区歌名、艺人名与专辑名。
 - **SMTC 原地改写**：保留 Apple Music 原生 `SourceAppUserModelId`、封面与时间轴，Lyricify / LyricsBlossom / BetterLyrics 等歌词软件无感生效。
-- **原生设置页内嵌**：直接在 Apple Music 的 **「设置 → 通用 (General)」** 页面底部嵌入原生风格的折叠设置卡片，自动适配深色/浅色主题，开关修改即时热生效。
+- **原生设置页内嵌**：直接在 Apple Music 的 **「设置 → 常规 (General)」** 页面底部嵌入原生风格的折叠设置卡片，自动适配深色/浅色主题，开关修改即时热生效。
 - **零后台常驻**：借鉴 [AMExclusive](https://github.com/AntiOblivionis/AMExclusive) 的伴生计划任务机制，仅在 `AppleMusic.exe` 启动时由 Windows 事件触发器（`EventID=201`）自动拉起轻量注入器 `title-scope-loader.exe`，注入 `title-scope.dll` 后立即退出。
 
 ---
@@ -15,7 +15,7 @@
 2. 双击运行 **`Install.cmd`**（无需管理员权限；若 Apple Music 正在运行，建议先退出再覆盖更新）。
 3. 打开 Apple Music：
    - 约 2 秒后自动生效，无需先播放歌曲。
-   - 打开 **设置 → 通用**，滚动到底部即可看到 **「原地区标题增强 (TitleScope)」** 卡片，点击 **「展开选项」** 调整语言白名单、罗马音策略、商店地区与清空缓存。
+   - 打开 **设置 → 常规**，滚动到底部即可看到 **「原地区标题增强 (TitleScope)」** 卡片，点击 **「展开选项」** 调整语言白名单、罗马音策略、商店地区与清空缓存。
 
 ### 卸载
 

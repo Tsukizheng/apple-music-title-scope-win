@@ -564,8 +564,9 @@ BOOL CALLBACK EnumUiWndProc(HWND hwnd, LPARAM lParam) {
     DWORD wpid = 0;
     GetWindowThreadProcessId(hwnd, &wpid);
     if (wpid != ctx->pid) return TRUE;
-    wchar_t cls[128] = {};
-    if (GetClassNameW(hwnd, cls, 128) > 0 && wcscmp(cls, L"WinUIDesktopWin32WindowClass") == 0) {
+    if (!IsWindowVisible(hwnd)) return TRUE;
+    RECT rc{};
+    if (GetWindowRect(hwnd, &rc) && (rc.right - rc.left) >= 200 && (rc.bottom - rc.top) >= 150) {
         ctx->bestHwnd = hwnd;
         return FALSE;
     }
