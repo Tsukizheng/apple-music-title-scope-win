@@ -124,19 +124,29 @@ bool SavePluginSettings(const PluginSettings& s) {
 
 } // namespace titlescope
 
+namespace {
+
+DWORD WINAPI BootstrapThreadProc(LPVOID) {
+    titlescope::LogLine(L"title-scope.dll attached to PID " + std::to_wstring(GetCurrentProcessId()));
+    if (MH_Initialize() != MH_OK) {
+        titlescope::LogLine(L"MH_Initialize failed");
+        return 1;
+    }
+    titlescope::StartEngine();
+    titlescope::StartSettingsUiAdapter();
+    return 0;
+}
+
+} // namespace
+
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserved) {
     if (ul_reason_for_call == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hModule);
         if (!titlescope::g_started.exchange(true)) {
-            std::thread([]() {
-                titlescope::LogLine(L"title-scope.dll attached to PID " + std::to_wstring(GetCurrentProcessId()));
-                if (MH_Initialize() != MH_OK) {
-                    titlescope::LogLine(L"MH_Initialize failed");
-                    return;
-                }
-                titlescope::StartEngine();
-                titlescope::StartSettingsUiAdapter();
-            }).detach();
+            HANDLE hThread = CreateThread(nullptr, 0, BootstrapThreadProc, nullptr, 0, nullptr);
+            if (hThread) {
+                CloseHandle(hThread);
+            }
         }
     } else if (ul_reason_for_call == DLL_PROCESS_DETACH && lpReserved == nullptr) {
         titlescope::StopSettingsUiAdapter();

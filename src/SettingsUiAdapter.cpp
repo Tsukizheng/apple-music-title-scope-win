@@ -17,9 +17,11 @@
 
 #include <atomic>
 #include <functional>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace titlescope {
@@ -36,8 +38,7 @@ constexpr wchar_t kDetailPanelName[] = L"TitleScopeSettingsDetailPanel";
 
 std::atomic<bool> g_uiStopping{false};
 std::atomic<bool> g_uiWorkerActive{false};
-std::atomic<bool> g_uiHookInstalled{false};
-std::atomic<HHOOK> g_uiMsgHook{nullptr};
+std::atomic<bool> g_loggedDispatcherBound{false};
 
 bool IsChineseUi() {
     LANGID lang = GetUserDefaultUILanguage();
@@ -48,42 +49,74 @@ const wchar_t* L10n(const wchar_t* zh, const wchar_t* en) {
     return IsChineseUi() ? zh : en;
 }
 
+std::wstring FormatHr(HRESULT hr) {
+    std::wostringstream ss;
+    ss << L"0x" << std::hex << static_cast<std::uint32_t>(hr);
+    return ss.str();
+}
+
 // Retrieve Apple Music's WinUI Window via AMP.Utils.dll!SharedUtils::GetAppProperty
-// Critical x64 MSVC ABI: winrt::IInspectable has a non-trivial destructor, so it is
-// returned via a hidden first pointer parameter (RCX).
-Xaml::Window GetAppleMusicWindow(const wchar_t* propName) {
+using GetAppPropertyFn = winrt::Windows::Foundation::IInspectable(__cdecl*)(winrt::hstring const&);
+
+GetAppPropertyFn ResolveGetAppProperty() {
+    static std::atomic<GetAppPropertyFn> cached{nullptr};
+    if (auto fn = cached.load(std::memory_order_acquire)) return fn;
     HMODULE utils = GetModuleHandleW(L"AMP.Utils.dll");
     if (!utils) return nullptr;
     constexpr char kExport[] =
         "?GetAppProperty@SharedUtils@@YA?AUIInspectable@Foundation@Windows@winrt@@AEBUhstring@5@@Z";
-    using GetAppPropertyFn = void**(__cdecl*)(void** outInspectable, const void* hstringPtr);
     auto fn = reinterpret_cast<GetAppPropertyFn>(GetProcAddress(utils, kExport));
-    if (!fn) return nullptr;
+    if (fn) {
+        cached.store(fn, std::memory_order_release);
+    }
+    return fn;
+}
 
-    winrt::hstring name(propName);
-    void* rawInsp = nullptr;
-    void* nameAbi = winrt::get_abi(name);
-    fn(&rawInsp, &nameAbi);
-    if (!rawInsp) return nullptr;
+Xaml::Window GetAppleMusicWindow(const wchar_t* propName) {
+    auto fn = ResolveGetAppProperty();
+    if (!fn || !propName || !propName[0]) return nullptr;
+    try {
+        auto insp = fn(winrt::hstring(propName));
+        if (!insp) return nullptr;
+        return insp.try_as<Xaml::Window>();
+    } catch (const winrt::hresult_error& err) {
+        static std::atomic<bool> loggedOnce{false};
+        if (!loggedOnce.exchange(true)) {
+            LogLine(L"[SettingsUI] GetAppProperty(" + std::wstring(propName) + L") failed hr=" +
+                    FormatHr(err.code()) + L" msg=" + std::wstring(err.message()));
+        }
+        return nullptr;
+    } catch (...) {
+        return nullptr;
+    }
+}
 
-    winrt::Windows::Foundation::IInspectable insp{rawInsp, winrt::take_ownership_from_abi};
-    return insp.try_as<Xaml::Window>();
+void LogDiscoveredPageOnce(const std::wstring& cls) {
+    static std::unordered_set<std::wstring> seen;
+    if (seen.insert(cls).second) {
+        LogLine(L"[SettingsUI] 发现页面: " + cls);
+    }
 }
 
 void FindGeneralSettingsPage(const Xaml::DependencyObject& node,
                              Xaml::DependencyObject& outPage,
+                             std::unordered_set<std::uintptr_t>& visited,
                              int depth) {
-    if (!node || outPage || depth > 28) return;
+    if (!node || outPage || depth > 36) return;
+
+    const auto identity = reinterpret_cast<std::uintptr_t>(winrt::get_abi(node));
+    if (!identity || !visited.insert(identity).second) return;
 
     // Skip our own controls and large virtualized lists
     if (auto fe = node.try_as<Xaml::FrameworkElement>()) {
         if (std::wstring_view(fe.Name()).starts_with(L"TitleScope")) return;
     }
-    if (node.try_as<Controls::ItemsRepeater>()) return;
+    if (node.try_as<Controls::ItemsRepeater>() || node.try_as<Controls::ItemsControl>()) return;
 
     if (auto page = node.try_as<Controls::Page>()) {
         std::wstring cls(winrt::get_class_name(node));
-        if (cls.find(L"GeneralSettingsPage") != std::wstring::npos) {
+        LogDiscoveredPageOnce(cls);
+        if (cls.find(L"GeneralSettings") != std::wstring::npos) {
             outPage = node;
             return;
         }
@@ -92,28 +125,35 @@ void FindGeneralSettingsPage(const Xaml::DependencyObject& node,
     // Descend logical content for Frame / UserControl / ContentControl
     if (auto frame = node.try_as<Controls::Frame>()) {
         if (auto c = frame.Content().try_as<Xaml::DependencyObject>()) {
-            FindGeneralSettingsPage(c, outPage, depth + 1);
+            FindGeneralSettingsPage(c, outPage, visited, depth + 1);
             if (outPage) return;
         }
     } else if (auto uc = node.try_as<Controls::UserControl>()) {
         if (auto c = uc.Content().try_as<Xaml::DependencyObject>()) {
-            FindGeneralSettingsPage(c, outPage, depth + 1);
+            FindGeneralSettingsPage(c, outPage, visited, depth + 1);
+            if (outPage) return;
+        }
+    } else if (auto cc = node.try_as<Controls::ContentControl>()) {
+        if (auto c = cc.Content().try_as<Xaml::DependencyObject>()) {
+            FindGeneralSettingsPage(c, outPage, visited, depth + 1);
             if (outPage) return;
         }
     }
 
     int count = Media::VisualTreeHelper::GetChildrenCount(node);
     for (int i = 0; i < count && !outPage; ++i) {
-        FindGeneralSettingsPage(Media::VisualTreeHelper::GetChild(node, i), outPage, depth + 1);
+        FindGeneralSettingsPage(Media::VisualTreeHelper::GetChild(node, i), outPage, visited, depth + 1);
     }
 }
 
 unsigned CountSettingsControls(const Xaml::DependencyObject& node, int depth) {
-    if (!node || depth > 10) return 0;
+    if (!node || depth > 12) return 0;
     unsigned score = 0;
     if (node.try_as<Controls::ToggleSwitch>() ||
         node.try_as<Controls::CheckBox>() ||
-        node.try_as<Controls::ComboBox>()) {
+        node.try_as<Controls::ComboBox>() ||
+        node.try_as<Controls::TextBox>() ||
+        node.try_as<Controls::Button>()) {
         score += 1;
     }
     int count = Media::VisualTreeHelper::GetChildrenCount(node);
@@ -127,7 +167,7 @@ void FindBestSettingsStackPanel(const Xaml::DependencyObject& node,
                                 Controls::StackPanel& best,
                                 unsigned& bestScore,
                                 int depth) {
-    if (!node || depth > 16) return;
+    if (!node || depth > 18) return;
     if (auto panel = node.try_as<Controls::StackPanel>()) {
         if (panel.Orientation() == Controls::Orientation::Vertical) {
             unsigned score = CountSettingsControls(panel, 0);
@@ -275,10 +315,21 @@ void UpdateSettingAndReload(std::function<void(PluginSettings&)> mutator, bool c
 }
 
 void MountSettingsCardOnGeneralPage(const Xaml::DependencyObject& generalPage) {
+    if (auto fe = generalPage.try_as<Xaml::FrameworkElement>()) {
+        if (!fe.IsLoaded()) return;
+    }
+
     Controls::StackPanel targetPanel{nullptr};
     unsigned bestScore = 0;
     FindBestSettingsStackPanel(generalPage, targetPanel, bestScore, 0);
-    if (!targetPanel || HasMountedCard(targetPanel)) return;
+    if (!targetPanel) {
+        static std::atomic<bool> loggedNoPanel{false};
+        if (!loggedNoPanel.exchange(true)) {
+            LogLine(L"[SettingsUI] 已找到常规设置页，但未找到可挂载的垂直 StackPanel");
+        }
+        return;
+    }
+    if (HasMountedCard(targetPanel)) return;
 
     Controls::Border sampleBorder{nullptr};
     std::vector<Controls::TextBlock> sampleTexts;
@@ -518,59 +569,47 @@ void MountSettingsCardOnGeneralPage(const Xaml::DependencyObject& generalPage) {
 
     Controls::Border rootCard = MakeNativeCard(sampleBorder, kRootCardName, rootStack);
     targetPanel.Children().Append(rootCard);
-    LogLine(L"[SettingsUI] 已在「通用 (General)」设置页挂载 TitleScope 原生设置卡片");
+    LogLine(L"[SettingsUI] 已在「常规 (General)」设置页挂载 TitleScope 原生设置卡片");
 }
 
-void TryScanAndMountOnUiThread() noexcept {
-    if (g_uiStopping.load()) return;
+void TryScanAndMountOnUiThread(const Xaml::Window& win) noexcept {
+    if (g_uiStopping.load() || !win) return;
     try {
-        static const wchar_t* kWindowProps[] = {L"MainWindow", L"SettingsWindow"};
-        for (const wchar_t* prop : kWindowProps) {
-            auto win = GetAppleMusicWindow(prop);
-            if (!win) continue;
-            auto content = win.Content().try_as<Xaml::DependencyObject>();
-            if (!content) continue;
-            Xaml::DependencyObject generalPage{nullptr};
-            FindGeneralSettingsPage(content, generalPage, 0);
-            if (generalPage) {
-                MountSettingsCardOnGeneralPage(generalPage);
+        std::unordered_set<std::uintptr_t> visited;
+        Xaml::DependencyObject generalPage{nullptr};
+
+        if (auto content = win.Content().try_as<Xaml::DependencyObject>()) {
+            FindGeneralSettingsPage(content, generalPage, visited, 0);
+        }
+
+        if (!generalPage) {
+            try {
+                auto popups = Media::VisualTreeHelper::GetOpenPopups(win);
+                for (const auto& popup : popups) {
+                    if (auto child = popup.Child().try_as<Xaml::DependencyObject>()) {
+                        FindGeneralSettingsPage(child, generalPage, visited, 0);
+                        if (generalPage) break;
+                    }
+                }
+            } catch (...) {
             }
         }
+
+        if (generalPage) {
+            MountSettingsCardOnGeneralPage(generalPage);
+        }
+    } catch (const winrt::hresult_error& err) {
+        static std::atomic<bool> loggedUiErr{false};
+        if (!loggedUiErr.exchange(true)) {
+            LogLine(L"[SettingsUI] 扫描/挂载异常 hr=" + FormatHr(err.code()) + L" msg=" +
+                    std::wstring(err.message()));
+        }
     } catch (...) {
-        // Never let a WinRT exception escape into AppleMusic's message loop
-    }
-}
-
-constexpr UINT WM_APP_TS_SETTINGS_SCAN = WM_APP + 215;
-
-LRESULT CALLBACK SettingsUiGetMsgProc(int code, WPARAM wParam, LPARAM lParam) {
-    if (code >= 0 && lParam && !g_uiStopping.load()) {
-        auto* msg = reinterpret_cast<MSG*>(lParam);
-        if (msg->message == WM_APP_TS_SETTINGS_SCAN) {
-            TryScanAndMountOnUiThread();
+        static std::atomic<bool> loggedUnknownErr{false};
+        if (!loggedUnknownErr.exchange(true)) {
+            LogLine(L"[SettingsUI] 扫描/挂载发生未知异常");
         }
     }
-    HHOOK h = g_uiMsgHook.load();
-    return CallNextHookEx(h, code, wParam, lParam);
-}
-
-struct FindUiWndCtx {
-    DWORD pid;
-    HWND bestHwnd;
-};
-
-BOOL CALLBACK EnumUiWndProc(HWND hwnd, LPARAM lParam) {
-    auto* ctx = reinterpret_cast<FindUiWndCtx*>(lParam);
-    DWORD wpid = 0;
-    GetWindowThreadProcessId(hwnd, &wpid);
-    if (wpid != ctx->pid) return TRUE;
-    if (!IsWindowVisible(hwnd)) return TRUE;
-    RECT rc{};
-    if (GetWindowRect(hwnd, &rc) && (rc.right - rc.left) >= 200 && (rc.bottom - rc.top) >= 150) {
-        ctx->bestHwnd = hwnd;
-        return FALSE;
-    }
-    return TRUE;
 }
 
 } // namespace
@@ -579,40 +618,49 @@ void StartSettingsUiAdapter() {
     g_uiStopping.store(false);
     g_uiWorkerActive.store(true);
     std::thread([]() {
+        try {
+            winrt::init_apartment(winrt::apartment_type::multi_threaded);
+        } catch (...) {
+        }
+        LogLine(L"[SettingsUI] 设置页适配器线程已启动");
+
         while (!g_uiStopping.load()) {
-            Sleep(1200);
+            Sleep(800);
             if (g_uiStopping.load()) break;
             if (GetModuleHandleW(L"AMP.Utils.dll") == nullptr) continue;
 
-            FindUiWndCtx ctx{GetCurrentProcessId(), nullptr};
-            EnumWindows(EnumUiWndProc, reinterpret_cast<LPARAM>(&ctx));
-            if (!ctx.bestHwnd) continue;
+            try {
+                auto win = GetAppleMusicWindow(L"MainWindow");
+                if (!win) continue;
+                auto dispatcher = win.DispatcherQueue();
+                if (!dispatcher) continue;
 
-            DWORD uiTid = GetWindowThreadProcessId(ctx.bestHwnd, nullptr);
-            if (!uiTid) continue;
-
-            if (!g_uiHookInstalled.load()) {
-                HHOOK h = SetWindowsHookExW(WH_GETMESSAGE, SettingsUiGetMsgProc, nullptr, uiTid);
-                if (h) {
-                    g_uiMsgHook.store(h);
-                    g_uiHookInstalled.store(true);
+                if (!g_loggedDispatcherBound.exchange(true)) {
+                    LogLine(L"[SettingsUI] 已获取 MainWindow DispatcherQueue，开始监听「常规」设置页");
                 }
-            }
-            if (g_uiHookInstalled.load()) {
-                PostMessageW(ctx.bestHwnd, WM_APP_TS_SETTINGS_SCAN, 0, 0);
+
+                auto weakWin = winrt::make_weak(win);
+                dispatcher.TryEnqueue([weakWin]() noexcept {
+                    if (g_uiStopping.load()) return;
+                    if (auto liveWin = weakWin.get()) {
+                        TryScanAndMountOnUiThread(liveWin);
+                    }
+                });
+            } catch (const winrt::hresult_error& err) {
+                static std::atomic<bool> loggedPollErr{false};
+                if (!loggedPollErr.exchange(true)) {
+                    LogLine(L"[SettingsUI] DispatcherQueue 调度失败 hr=" + FormatHr(err.code()) +
+                            L" msg=" + std::wstring(err.message()));
+                }
+            } catch (...) {
             }
         }
-        HHOOK old = g_uiMsgHook.exchange(nullptr);
-        if (old) UnhookWindowsHookEx(old);
-        g_uiHookInstalled.store(false);
         g_uiWorkerActive.store(false);
     }).detach();
 }
 
 void StopSettingsUiAdapter() {
     g_uiStopping.store(true);
-    HHOOK old = g_uiMsgHook.exchange(nullptr);
-    if (old) UnhookWindowsHookEx(old);
     for (int i = 0; i < 30 && g_uiWorkerActive.load(); ++i) {
         Sleep(50);
     }
