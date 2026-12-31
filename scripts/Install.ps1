@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$SourceDirectory = (Split-Path -Parent $PSScriptRoot),
     [string]$InstallDirectory = (Join-Path $env:PUBLIC 'TitleScope')
