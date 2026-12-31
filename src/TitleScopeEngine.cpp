@@ -1082,6 +1082,23 @@ struct TrackCache {
             }
         }
         {
+            std::ifstream in(WideToUtf8(dataDir + L"\\album_aliases.tsv"), std::ios::binary);
+            std::string line;
+            while (std::getline(in, line)) {
+                std::vector<std::string> cols;
+                std::stringstream ss(line);
+                std::string item;
+                while (std::getline(ss, item, '\t')) cols.push_back(item);
+                if (cols.size() >= 3) {
+                    std::wstring k = Utf8ToWide(cols[0]);
+                    std::wstring v = Utf8ToWide(cols[1]);
+                    if (!k.empty() && !v.empty() && ToLowerW(v) != k) {
+                        albumAliases[std::move(k)] = {std::move(v), cols[2]};
+                    }
+                }
+            }
+        }
+        {
             persistedNegatives.clear();
             int64_t nowSec = NowEpochSec();
             std::ifstream in(WideToUtf8(dataDir + L"\\negative.tsv"), std::ios::binary);
@@ -1157,6 +1174,18 @@ struct TrackCache {
             std::wstring dst = dataDir + L"\\artist_aliases.tsv";
             std::ofstream out(WideToUtf8(tmp), std::ios::binary | std::ios::trunc);
             for (const auto& [k, v] : artistAliases) {
+                out << EscapeField(WideToUtf8(k)) << '\t'
+                    << EscapeField(WideToUtf8(v.first)) << '\t'
+                    << EscapeField(v.second) << '\n';
+            }
+            out.close();
+            MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING);
+        }
+        {
+            std::wstring tmp = dataDir + L"\\album_aliases.tsv.tmp";
+            std::wstring dst = dataDir + L"\\album_aliases.tsv";
+            std::ofstream out(WideToUtf8(tmp), std::ios::binary | std::ios::trunc);
+            for (const auto& [k, v] : albumAliases) {
                 out << EscapeField(WideToUtf8(k)) << '\t'
                     << EscapeField(WideToUtf8(v.first)) << '\t'
                     << EscapeField(v.second) << '\n';
@@ -1289,12 +1318,18 @@ struct TrackCache {
         return true;
     }
 
-    void RememberAlbumAlias(const std::wstring& rawAlbum, const std::wstring& resolvedAlbum, const std::string& lang) {
+    bool RememberAlbumAlias(const std::wstring& rawAlbum, const std::wstring& resolvedAlbum, const std::string& lang) {
         std::wstring key = ToLowerW(TrimW(rawAlbum));
         std::wstring val = TrimW(resolvedAlbum);
-        if (key.empty() || val.empty() || ToLowerW(val) == key) return;
+        if (key.empty() || val.empty() || ToLowerW(val) == key) return false;
         std::lock_guard<std::mutex> lock(mtx);
+        auto it = albumAliases.find(key);
+        if (it != albumAliases.end() && it->second.first == val && it->second.second == lang) {
+            return false;
+        }
         albumAliases[key] = {val, lang};
+        PersistLocked();
+        return true;
     }
 
     bool TryGetAlbumAlias(const std::wstring& rawAlbum, std::wstring& outResolved, std::string& outLang) {
@@ -2851,7 +2886,8 @@ struct UiResolveJob {
     std::vector<std::wstring> rawArtists;
     std::wstring rawAlbum;
     void* notifyIdentity = nullptr;
-    void* notifySubLinksIdentity = nullptr;
+    std::vector<void*> notifyVecIdentities;
+    std::vector<void*> notifyLinkIdentities;
     std::vector<std::wstring> notifyProps;
 };
 
@@ -3087,16 +3123,17 @@ void ResolverWorkerLoop() {
                 if (!resolved->artist.empty()) {
                     g_cache.RememberArtistLang(resolved->artist, resolved->language);
                 }
+                bool albumAliasAdded = false;
                 if (job.kind == UiJobKind::AlbumByAdamId) {
-                    g_cache.RememberAlbumAlias(job.rawTitle, resolved->title, resolved->language);
+                    albumAliasAdded = g_cache.RememberAlbumAlias(job.rawTitle, resolved->title, resolved->language);
                 } else if (!job.rawAlbum.empty() && !resolved->album.empty()) {
-                    g_cache.RememberAlbumAlias(job.rawAlbum, resolved->album, resolved->language);
+                    albumAliasAdded = g_cache.RememberAlbumAlias(job.rawAlbum, resolved->album, resolved->language);
                 }
 
                 bool changed = (resolved->title != job.rawTitle) ||
                                (!job.rawArtist.empty() && !resolved->artist.empty() && resolved->artist != job.rawArtist) ||
                                (!job.rawAlbum.empty() && !resolved->album.empty() && resolved->album != job.rawAlbum) ||
-                               artistAliasAdded;
+                               artistAliasAdded || albumAliasAdded;
                 if (changed) {
                     LogDebug(L"[UI 原地修正] " + job.rawTitle +
                              (job.rawArtist.empty() ? L"" : (L" - " + job.rawArtist)) +
@@ -3106,8 +3143,11 @@ void ResolverWorkerLoop() {
                     if (job.notifyIdentity) {
                         PostPropertyChanged(job.notifyIdentity, job.notifyProps);
                     }
-                    if (job.notifySubLinksIdentity) {
-                        PostVectorChanged(job.notifySubLinksIdentity);
+                    for (void* vecId : job.notifyVecIdentities) {
+                        if (vecId) PostVectorChanged(vecId);
+                    }
+                    for (void* linkId : job.notifyLinkIdentities) {
+                        if (linkId) PostPropertyChanged(linkId, {L"Title", L""});
                     }
                 } else {
                     g_cache.PutNegative(job.cacheKey, /*isTransient=*/false);
@@ -3145,15 +3185,31 @@ void ReadNowPlayingRawFields(void* obj, std::wstring& outTitle, std::wstring& ou
     }
 }
 
-void ReadAllLinkTitlesFromCollection(void* maybeListOrVec, int depth, std::vector<std::wstring>& outTitles) {
+void AppendUniquePtr(std::vector<void*>& list, void* ptr) {
+    if (!ptr) return;
+    for (void* existing : list) {
+        if (existing == ptr) return;
+    }
+    list.push_back(ptr);
+}
+
+void ReadAllLinkTitlesFromCollection(void* maybeListOrVec,
+                                     int depth,
+                                     std::vector<std::wstring>& outTitles,
+                                     std::vector<void*>* outVecIds = nullptr,
+                                     std::vector<void*>* outLinkIds = nullptr,
+                                     bool filterMetadataSubtitles = true) {
     if (!maybeListOrVec || depth > 3 || outTitles.size() >= 8) return;
     void* ilink = nullptr;
     if (SUCCEEDED(reinterpret_cast<IUnknown*>(maybeListOrVec)->QueryInterface(IID_ILink, &ilink)) && ilink) {
+        if (outLinkIds) {
+            AppendUniquePtr(*outLinkIds, GetComIdentity(ilink));
+        }
         using GetHStrFn = HRESULT(STDMETHODCALLTYPE*)(void*, HSTRING*);
         HSTRING h = nullptr;
         if (SUCCEEDED(GetVtableMethod<GetHStrFn>(ilink, 8)(ilink, &h)) && h) {
             std::wstring s = TrimW(ConsumeHString(h));
-            if (!s.empty() && !TrackCache::IsMetadataSubtitleNotArtist(s)) {
+            if (!s.empty() && (!filterMetadataSubtitles || !TrackCache::IsMetadataSubtitleNotArtist(s))) {
                 outTitles.push_back(std::move(s));
             }
         }
@@ -3161,12 +3217,20 @@ void ReadAllLinkTitlesFromCollection(void* maybeListOrVec, int depth, std::vecto
         return;
     }
 
+    if (outVecIds) {
+        void* obsVec = nullptr;
+        if (SUCCEEDED(reinterpret_cast<IUnknown*>(maybeListOrVec)->QueryInterface(IID_IObservableVector_Link, &obsVec)) && obsVec) {
+            AppendUniquePtr(*outVecIds, GetComIdentity(obsVec));
+            reinterpret_cast<IUnknown*>(obsVec)->Release();
+        }
+    }
+
     void* attrList = nullptr;
     if (SUCCEEDED(reinterpret_cast<IUnknown*>(maybeListOrVec)->QueryInterface(IID_IAttributedLinkList, &attrList)) && attrList) {
         using GetObjFn = HRESULT(STDMETHODCALLTYPE*)(void*, void**);
         void* linksVec = nullptr;
         if (SUCCEEDED(GetVtableMethod<GetObjFn>(attrList, 6)(attrList, &linksVec)) && linksVec) {
-            ReadAllLinkTitlesFromCollection(linksVec, depth + 1, outTitles);
+            ReadAllLinkTitlesFromCollection(linksVec, depth + 1, outTitles, outVecIds, outLinkIds, filterMetadataSubtitles);
             reinterpret_cast<IUnknown*>(linksVec)->Release();
         }
         reinterpret_cast<IUnknown*>(attrList)->Release();
@@ -3192,7 +3256,7 @@ void ReadAllLinkTitlesFromCollection(void* maybeListOrVec, int depth, std::vecto
         for (uint32_t i = 0; i < limit && outTitles.size() < 8; ++i) {
             void* elem = nullptr;
             if (SUCCEEDED(GetVtableMethod<GetAtFn>(vec, 6)(vec, i, &elem)) && elem) {
-                ReadAllLinkTitlesFromCollection(elem, depth + 1, outTitles);
+                ReadAllLinkTitlesFromCollection(elem, depth + 1, outTitles, outVecIds, outLinkIds, filterMetadataSubtitles);
                 reinterpret_cast<IUnknown*>(elem)->Release();
             }
         }
@@ -3200,26 +3264,51 @@ void ReadAllLinkTitlesFromCollection(void* maybeListOrVec, int depth, std::vecto
     if (ownedVec) reinterpret_cast<IUnknown*>(vec)->Release();
 }
 
-std::vector<std::wstring> ReadLockupAllArtists(void* obj, void** outSubLinksIdentity = nullptr) {
-    if (outSubLinksIdentity) *outSubLinksIdentity = nullptr;
+std::vector<std::wstring> ReadLockupAllArtists(void* obj,
+                                               std::vector<void*>* outVecIds = nullptr,
+                                               std::vector<void*>* outLinkIds = nullptr) {
     std::vector<std::wstring> artists;
     void* ilockup = nullptr;
     if (FAILED(reinterpret_cast<IUnknown*>(obj)->QueryInterface(IID_ILockup, &ilockup)) || !ilockup) return artists;
     using GetObjFn = HRESULT(STDMETHODCALLTYPE*)(void*, void**);
     void* subLinks = nullptr;
     if (SUCCEEDED(GetVtableMethod<GetObjFn>(ilockup, 10)(ilockup, &subLinks)) && subLinks) {
-        if (outSubLinksIdentity) {
-            void* obsVec = nullptr;
-            if (SUCCEEDED(reinterpret_cast<IUnknown*>(subLinks)->QueryInterface(IID_IObservableVector_Link, &obsVec)) && obsVec) {
-                *outSubLinksIdentity = GetComIdentity(obsVec);
-                reinterpret_cast<IUnknown*>(obsVec)->Release();
-            }
-        }
-        ReadAllLinkTitlesFromCollection(subLinks, 0, artists);
+        ReadAllLinkTitlesFromCollection(subLinks, 0, artists, outVecIds, outLinkIds, true);
         reinterpret_cast<IUnknown*>(subLinks)->Release();
     }
     reinterpret_cast<IUnknown*>(ilockup)->Release();
     return artists;
+}
+
+std::wstring ReadLockupTertiaryAlbum(void* obj,
+                                     std::vector<void*>* outVecIds = nullptr,
+                                     std::vector<void*>* outLinkIds = nullptr) {
+    std::vector<std::wstring> albums;
+    using GetObjFn = HRESULT(STDMETHODCALLTYPE*)(void*, void**);
+
+    void* iplTrack = nullptr;
+    if (SUCCEEDED(reinterpret_cast<IUnknown*>(obj)->QueryInterface(IID_IPlaylistTrackLockup, &iplTrack)) && iplTrack) {
+        void* tertLinks = nullptr;
+        if (SUCCEEDED(GetVtableMethod<GetObjFn>(iplTrack, 12)(iplTrack, &tertLinks)) && tertLinks) {
+            ReadAllLinkTitlesFromCollection(tertLinks, 0, albums, outVecIds, outLinkIds, false);
+            reinterpret_cast<IUnknown*>(tertLinks)->Release();
+        }
+        reinterpret_cast<IUnknown*>(iplTrack)->Release();
+    }
+
+    if (albums.empty()) {
+        void* itrack = nullptr;
+        if (SUCCEEDED(reinterpret_cast<IUnknown*>(obj)->QueryInterface(IID_ITrackLockup, &itrack)) && itrack) {
+            void* tertLinks = nullptr;
+            if (SUCCEEDED(GetVtableMethod<GetObjFn>(itrack, 17)(itrack, &tertLinks)) && tertLinks) {
+                ReadAllLinkTitlesFromCollection(tertLinks, 0, albums, outVecIds, outLinkIds, false);
+                reinterpret_cast<IUnknown*>(tertLinks)->Release();
+            }
+            reinterpret_cast<IUnknown*>(itrack)->Release();
+        }
+    }
+
+    return albums.empty() ? L"" : albums[0];
 }
 
 std::wstring JoinArtistList(const std::vector<std::wstring>& artists) {
@@ -3247,6 +3336,12 @@ void DiscoverLinkCollection(void* maybeListOrVec, int depth) {
     if (SUCCEEDED(reinterpret_cast<IUnknown*>(maybeListOrVec)->QueryInterface(IID_ILink, &ilink)) && ilink) {
         g_linkHookFound.store(true);
         QueueHook(GetVtableMethod<void*>(ilink, 8), L"Link::Title", HookKind::Getter, GetterRole::LinkTitle);
+        void* inpc = nullptr;
+        if (SUCCEEDED(reinterpret_cast<IUnknown*>(maybeListOrVec)->QueryInterface(IID_INotifyPropertyChanged, &inpc)) && inpc) {
+            QueueHook(GetVtableMethod<void*>(inpc, 6), L"Link::add_PropChanged", HookKind::AddPropChanged);
+            QueueHook(GetVtableMethod<void*>(inpc, 7), L"Link::remove_PropChanged", HookKind::RemovePropChanged);
+            reinterpret_cast<IUnknown*>(inpc)->Release();
+        }
         reinterpret_cast<IUnknown*>(ilink)->Release();
         return;
     }
@@ -3773,9 +3868,11 @@ HRESULT HandleGetterHook(int slotIdx, void* pThis, HSTRING* outVal) {
             ResolvedAlias cached;
             bool hit = false;
             std::wstring idKey = IsAllDigitsAscii(desc.adamId) ? (L"id:" + Utf8ToWide(desc.adamId)) : L"";
-            void* subLinksId = nullptr;
-            std::vector<std::wstring> rawArtists = ReadLockupAllArtists(pThis, &subLinksId);
+            std::vector<void*> vecIds;
+            std::vector<void*> linkIds;
+            std::vector<std::wstring> rawArtists = ReadLockupAllArtists(pThis, &vecIds, &linkIds);
             std::wstring rawArtist = JoinArtistList(rawArtists);
+            std::wstring rawAlbum = ReadLockupTertiaryAlbum(pThis, &vecIds, &linkIds);
 
             if (!idKey.empty() && g_cache.TryGet(idKey, cached)) {
                 hit = true;
@@ -3789,10 +3886,23 @@ HRESULT HandleGetterHook(int slotIdx, void* pThis, HSTRING* outVal) {
                 if (!cached.title.empty() && cached.title != origText) {
                     ReplaceHString(outVal, cached.title);
                 }
-                // Teach artist_aliases even on a cache hit so playlist artist links get corrected immediately
+                bool linkUpdated = false;
                 if (!rawArtists.empty() && !cached.artist.empty()) {
-                    if (g_cache.RememberArtistAliasesFromList(rawArtists, cached.artist, cached.language) && subLinksId) {
-                        PostVectorChanged(subLinksId);
+                    if (g_cache.RememberArtistAliasesFromList(rawArtists, cached.artist, cached.language)) {
+                        linkUpdated = true;
+                    }
+                }
+                if (!rawAlbum.empty() && !cached.album.empty()) {
+                    if (g_cache.RememberAlbumAlias(rawAlbum, cached.album, cached.language)) {
+                        linkUpdated = true;
+                    }
+                }
+                if (linkUpdated) {
+                    for (void* vecId : vecIds) {
+                        if (vecId) PostVectorChanged(vecId);
+                    }
+                    for (void* linkId : linkIds) {
+                        if (linkId) PostPropertyChanged(linkId, {L"Title", L""});
                     }
                 }
             } else {
@@ -3808,8 +3918,10 @@ HRESULT HandleGetterHook(int slotIdx, void* pThis, HSTRING* outVal) {
                 job.rawTitle = origText;
                 job.rawArtist = rawArtist;
                 job.rawArtists = std::move(rawArtists);
+                job.rawAlbum = std::move(rawAlbum);
                 job.notifyIdentity = GetComIdentity(pThis);
-                job.notifySubLinksIdentity = subLinksId;
+                job.notifyVecIdentities = std::move(vecIds);
+                job.notifyLinkIdentities = std::move(linkIds);
                 job.notifyProps = {L"Title", L"SubtitleLinks", L"TertiaryLinks", L""};
                 EnqueueResolveJob(std::move(job), /*highPriority=*/false);
             }
@@ -3832,19 +3944,25 @@ HRESULT HandleGetterHook(int slotIdx, void* pThis, HSTRING* outVal) {
             } else if ((desc.isAlbum || isAlbumOnlyCard) && IsAllDigitsAscii(desc.adamId)) {
                 std::wstring albKey = L"album:" + Utf8ToWide(desc.adamId);
                 ResolvedAlias cached;
-                void* subLinksId = nullptr;
+                std::vector<void*> vecIds;
+                std::vector<void*> linkIds;
                 if (g_cache.TryGet(albKey, cached) && cfg.IsAliasAllowed(cached.language, cached.title, cached.artist)) {
                     if (!cached.title.empty() && cached.title != origText) {
                         ReplaceHString(outVal, cached.title);
                     }
-                    std::vector<std::wstring> rawArtists = ReadLockupAllArtists(pThis, &subLinksId);
+                    std::vector<std::wstring> rawArtists = ReadLockupAllArtists(pThis, &vecIds, &linkIds);
                     if (!rawArtists.empty() && !cached.artist.empty()) {
-                        if (g_cache.RememberArtistAliasesFromList(rawArtists, cached.artist, cached.language) && subLinksId) {
-                            PostVectorChanged(subLinksId);
+                        if (g_cache.RememberArtistAliasesFromList(rawArtists, cached.artist, cached.language)) {
+                            for (void* vecId : vecIds) {
+                                if (vecId) PostVectorChanged(vecId);
+                            }
+                            for (void* linkId : linkIds) {
+                                if (linkId) PostPropertyChanged(linkId, {L"Title", L""});
+                            }
                         }
                     }
                 } else {
-                    std::vector<std::wstring> rawArtists = ReadLockupAllArtists(pThis, &subLinksId);
+                    std::vector<std::wstring> rawArtists = ReadLockupAllArtists(pThis, &vecIds, &linkIds);
                     UiResolveJob job;
                     job.kind = UiJobKind::AlbumByAdamId;
                     job.cacheKey = albKey;
@@ -3853,26 +3971,33 @@ HRESULT HandleGetterHook(int slotIdx, void* pThis, HSTRING* outVal) {
                     job.rawArtist = JoinArtistList(rawArtists);
                     job.rawArtists = std::move(rawArtists);
                     job.notifyIdentity = GetComIdentity(pThis);
-                    job.notifySubLinksIdentity = subLinksId;
+                    job.notifyVecIdentities = std::move(vecIds);
+                    job.notifyLinkIdentities = std::move(linkIds);
                     job.notifyProps = {L"Title", L"SubtitleLinks", L""};
                     EnqueueResolveJob(std::move(job), /*highPriority=*/false);
                 }
             } else if (!isAlbumOnlyCard && IsAllDigitsAscii(desc.adamId)) {
                 std::wstring idKey = L"id:" + Utf8ToWide(desc.adamId);
                 ResolvedAlias cached;
-                void* subLinksId = nullptr;
+                std::vector<void*> vecIds;
+                std::vector<void*> linkIds;
                 if (g_cache.TryGet(idKey, cached) && cfg.IsAliasAllowed(cached.language, cached.title, cached.artist)) {
                     if (!cached.title.empty() && cached.title != origText) {
                         ReplaceHString(outVal, cached.title);
                     }
-                    std::vector<std::wstring> rawArtists = ReadLockupAllArtists(pThis, &subLinksId);
+                    std::vector<std::wstring> rawArtists = ReadLockupAllArtists(pThis, &vecIds, &linkIds);
                     if (!rawArtists.empty() && !cached.artist.empty()) {
-                        if (g_cache.RememberArtistAliasesFromList(rawArtists, cached.artist, cached.language) && subLinksId) {
-                            PostVectorChanged(subLinksId);
+                        if (g_cache.RememberArtistAliasesFromList(rawArtists, cached.artist, cached.language)) {
+                            for (void* vecId : vecIds) {
+                                if (vecId) PostVectorChanged(vecId);
+                            }
+                            for (void* linkId : linkIds) {
+                                if (linkId) PostPropertyChanged(linkId, {L"Title", L""});
+                            }
                         }
                     }
                 } else {
-                    std::vector<std::wstring> rawArtists = ReadLockupAllArtists(pThis, &subLinksId);
+                    std::vector<std::wstring> rawArtists = ReadLockupAllArtists(pThis, &vecIds, &linkIds);
                     UiResolveJob job;
                     job.kind = UiJobKind::SongByAdamId;
                     job.cacheKey = idKey;
@@ -3881,7 +4006,8 @@ HRESULT HandleGetterHook(int slotIdx, void* pThis, HSTRING* outVal) {
                     job.rawArtist = JoinArtistList(rawArtists);
                     job.rawArtists = std::move(rawArtists);
                     job.notifyIdentity = GetComIdentity(pThis);
-                    job.notifySubLinksIdentity = subLinksId;
+                    job.notifyVecIdentities = std::move(vecIds);
+                    job.notifyLinkIdentities = std::move(linkIds);
                     job.notifyProps = {L"Title", L"SubtitleLinks", L""};
                     EnqueueResolveJob(std::move(job), /*highPriority=*/false);
                 }

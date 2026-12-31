@@ -80,6 +80,7 @@ Xaml::Window GetAppleMusicWindow(const wchar_t* propName) {
         if (!insp) return nullptr;
         return insp.try_as<Xaml::Window>();
     } catch (const winrt::hresult_error& err) {
+        if (err.code() == E_BOUNDS) return nullptr;
         static std::atomic<bool> loggedOnce{false};
         if (!loggedOnce.exchange(true)) {
             LogLine(L"[SettingsUI] GetAppProperty(" + std::wstring(propName) + L") failed hr=" +
@@ -183,29 +184,56 @@ void FindBestSettingsStackPanel(const Xaml::DependencyObject& node,
     }
 }
 
-void FindSampleBorderAndTextBlocks(const Xaml::DependencyObject& node,
-                                   Controls::Border& sampleBorder,
-                                   std::vector<Controls::TextBlock>& sampleTexts,
-                                   int depth) {
-    if (!node || depth > 12) return;
-    if (!sampleBorder) {
-        if (auto b = node.try_as<Controls::Border>()) {
-            if (b.Background() || b.BorderBrush()) {
-                sampleBorder = b;
-            }
+Media::Brush LookupThemeBrush(const wchar_t* key) {
+    try {
+        auto app = Xaml::Application::Current();
+        if (!app) return nullptr;
+        auto res = app.Resources();
+        if (!res) return nullptr;
+        auto boxedKey = winrt::box_value(key);
+        if (res.HasKey(boxedKey)) {
+            return res.Lookup(boxedKey).try_as<Media::Brush>();
         }
+    } catch (...) {
     }
-    if (sampleTexts.size() < 2) {
-        if (auto tb = node.try_as<Controls::TextBlock>()) {
-            if (!tb.Text().empty() && tb.Style()) {
-                sampleTexts.push_back(tb);
-            }
+    return nullptr;
+}
+
+Controls::Border FindNativeCardBorderInSubtree(const Xaml::DependencyObject& node, int depth) {
+    if (!node || depth > 5) return nullptr;
+    if (auto b = node.try_as<Controls::Border>()) {
+        if (b.Background() && b.BorderBrush() && b.ActualWidth() >= 300.0) {
+            return b;
         }
     }
     int count = Media::VisualTreeHelper::GetChildrenCount(node);
     for (int i = 0; i < count; ++i) {
-        FindSampleBorderAndTextBlocks(Media::VisualTreeHelper::GetChild(node, i), sampleBorder, sampleTexts, depth + 1);
+        if (auto found = FindNativeCardBorderInSubtree(Media::VisualTreeHelper::GetChild(node, i), depth + 1)) {
+            return found;
+        }
     }
+    return nullptr;
+}
+
+Controls::Border FindNativeCardBorder(const Controls::StackPanel& panel) {
+    auto children = panel.Children();
+    uint32_t n = children.Size();
+    for (uint32_t i = n; i > 0; --i) {
+        if (auto found = FindNativeCardBorderInSubtree(children.GetAt(i - 1), 0)) {
+            return found;
+        }
+    }
+    return nullptr;
+}
+
+Controls::Border MakeDivider(const Media::Brush& dividerBrush) {
+    Controls::Border line;
+    line.Height(1.0);
+    line.HorizontalAlignment(Xaml::HorizontalAlignment::Stretch);
+    if (dividerBrush) {
+        line.Background(dividerBrush);
+    }
+    return line;
 }
 
 bool HasMountedCard(const Controls::StackPanel& panel) {
@@ -229,26 +257,51 @@ std::wstring FormatCacheSummary() {
            std::to_wstring(st.artistAliasCount) + L" artist aliases";
 }
 
-Controls::Border MakeNativeCard(const Controls::Border& sample,
+Controls::Border MakeNativeCard(const Controls::Border& sampleCard,
+                                const Xaml::FrameworkElement& nativeSibling,
                                 const wchar_t* name,
                                 const Xaml::UIElement& content) {
     Controls::Border card;
     card.Name(name);
     card.Child(content);
-    if (sample) {
-        card.Background(sample.Background());
-        card.BorderBrush(sample.BorderBrush());
-        card.BorderThickness(sample.BorderThickness());
-        card.CornerRadius(sample.CornerRadius());
-        card.Padding(sample.Padding());
-        card.Margin(sample.Margin());
-        card.HorizontalAlignment(sample.HorizontalAlignment());
-        card.MaxWidth(sample.MaxWidth());
+    card.Padding(Xaml::Thickness{0, 0, 0, 0});
+    card.HorizontalAlignment(Xaml::HorizontalAlignment::Stretch);
+
+    if (sampleCard) {
+        card.Background(sampleCard.Background());
+        card.BorderBrush(sampleCard.BorderBrush());
+        auto bt = sampleCard.BorderThickness();
+        if (bt.Left > 0 || bt.Top > 0 || bt.Right > 0 || bt.Bottom > 0) {
+            card.BorderThickness(bt);
+        } else {
+            card.BorderThickness(Xaml::Thickness{1, 1, 1, 1});
+        }
+        auto cr = sampleCard.CornerRadius();
+        if (cr.TopLeft > 0 || cr.TopRight > 0 || cr.BottomRight > 0 || cr.BottomLeft > 0) {
+            card.CornerRadius(cr);
+        } else {
+            card.CornerRadius(Xaml::CornerRadius{6, 6, 6, 6});
+        }
     } else {
+        if (auto bg = LookupThemeBrush(L"CardBackgroundFillColorDefaultBrush")) {
+            card.Background(bg);
+        }
+        if (auto br = LookupThemeBrush(L"CardStrokeColorDefaultBrush")) {
+            card.BorderBrush(br);
+        }
+        card.BorderThickness(Xaml::Thickness{1, 1, 1, 1});
         card.CornerRadius(Xaml::CornerRadius{6, 6, 6, 6});
-        card.Padding(Xaml::Thickness{16, 12, 16, 12});
+    }
+
+    if (nativeSibling) {
+        auto m = nativeSibling.Margin();
+        card.Margin(Xaml::Thickness{m.Left, m.Top > 0 ? m.Top : 8.0, m.Right, m.Bottom > 0 ? m.Bottom : 8.0});
+        double maxW = nativeSibling.MaxWidth();
+        if (maxW > 300.0 && maxW < 10000.0) {
+            card.MaxWidth(maxW);
+        }
+    } else {
         card.Margin(Xaml::Thickness{0, 8, 0, 8});
-        card.HorizontalAlignment(Xaml::HorizontalAlignment::Stretch);
     }
     return card;
 }
@@ -256,10 +309,11 @@ Controls::Border MakeNativeCard(const Controls::Border& sample,
 Controls::Grid MakeToggleRow(const wchar_t* titleText,
                              const wchar_t* descText,
                              bool initialVal,
-                             const std::vector<Controls::TextBlock>& sampleTexts,
+                             const Media::Brush& secondaryBrush,
                              std::function<void(bool)> onChanged) {
     Controls::Grid row;
-    row.Margin(Xaml::Thickness{0, 4, 0, 4});
+    row.Padding(Xaml::Thickness{16, 12, 16, 12});
+    row.MinHeight(52.0);
     Controls::ColumnDefinition c0;
     c0.Width(Xaml::GridLength{1.0, Xaml::GridUnitType::Star});
     Controls::ColumnDefinition c1;
@@ -269,21 +323,22 @@ Controls::Grid MakeToggleRow(const wchar_t* titleText,
 
     Controls::StackPanel labels;
     labels.VerticalAlignment(Xaml::VerticalAlignment::Center);
+    labels.Spacing(2.0);
     labels.Margin(Xaml::Thickness{0, 0, 16, 0});
 
     Controls::TextBlock title;
     title.Text(titleText);
+    title.FontSize(14.0);
     title.TextWrapping(Xaml::TextWrapping::Wrap);
-    if (!sampleTexts.empty()) title.Style(sampleTexts[0].Style());
     labels.Children().Append(title);
 
     if (descText && descText[0]) {
         Controls::TextBlock desc;
         desc.Text(descText);
+        desc.FontSize(12.0);
         desc.TextWrapping(Xaml::TextWrapping::Wrap);
-        desc.Opacity(0.75);
-        if (sampleTexts.size() > 1) desc.Style(sampleTexts[1].Style());
-        else desc.FontSize(12.0);
+        if (secondaryBrush) desc.Foreground(secondaryBrush);
+        else desc.Opacity(0.68);
         labels.Children().Append(desc);
     }
 
@@ -305,6 +360,13 @@ Controls::Grid MakeToggleRow(const wchar_t* titleText,
     row.Children().Append(labels);
     row.Children().Append(sw);
     return row;
+}
+
+void AppendDetailRow(Controls::StackPanel& detailPanel,
+                     const Media::Brush& dividerBrush,
+                     const Xaml::UIElement& row) {
+    detailPanel.Children().Append(MakeDivider(dividerBrush));
+    detailPanel.Children().Append(row);
 }
 
 void UpdateSettingAndReload(std::function<void(PluginSettings&)> mutator, bool clearCache = false) {
@@ -331,18 +393,29 @@ void MountSettingsCardOnGeneralPage(const Xaml::DependencyObject& generalPage) {
     }
     if (HasMountedCard(targetPanel)) return;
 
-    Controls::Border sampleBorder{nullptr};
-    std::vector<Controls::TextBlock> sampleTexts;
-    FindSampleBorderAndTextBlocks(targetPanel, sampleBorder, sampleTexts, 0);
+    Controls::Border sampleCard = FindNativeCardBorder(targetPanel);
+    Xaml::FrameworkElement nativeSibling{nullptr};
+    auto existingCount = targetPanel.Children().Size();
+    if (existingCount > 0) {
+        nativeSibling = targetPanel.Children().GetAt(existingCount - 1).try_as<Xaml::FrameworkElement>();
+    }
+
+    Media::Brush secondaryBrush = LookupThemeBrush(L"TextFillColorSecondaryBrush");
+    Media::Brush dividerBrush = LookupThemeBrush(L"DividerStrokeColorDefaultBrush");
+    if (!dividerBrush) {
+        dividerBrush = sampleCard ? sampleCard.BorderBrush() : LookupThemeBrush(L"CardStrokeColorDefaultBrush");
+    }
 
     PluginSettings cfg = LoadPluginSettings();
 
-    // Outer container inside the native-styled card
+    // Outer container inside the native-styled card (full-bleed dividers, matching native SettingsExpander)
     Controls::StackPanel rootStack;
-    rootStack.Spacing(8.0);
+    rootStack.Spacing(0.0);
 
-    // Header row: Title + Status + Expand Button + Master Toggle
+    // Header row: Title + Status + Master Toggle + Native Chevron Button
     Controls::Grid headerGrid;
+    headerGrid.Padding(Xaml::Thickness{16, 14, 12, 14});
+    headerGrid.MinHeight(64.0);
     Controls::ColumnDefinition hc0;
     hc0.Width(Xaml::GridLength{1.0, Xaml::GridUnitType::Star});
     Controls::ColumnDefinition hc1;
@@ -352,30 +425,26 @@ void MountSettingsCardOnGeneralPage(const Xaml::DependencyObject& generalPage) {
 
     Controls::StackPanel headerLabels;
     headerLabels.VerticalAlignment(Xaml::VerticalAlignment::Center);
+    headerLabels.Spacing(2.0);
     headerLabels.Margin(Xaml::Thickness{0, 0, 12, 0});
 
     Controls::TextBlock headerTitle;
     headerTitle.Text(L10n(L"原地区标题增强 (TitleScope)", L"Original-Region Titles (TitleScope)"));
-    headerTitle.FontSize(15.0);
-    if (!sampleTexts.empty()) headerTitle.Style(sampleTexts[0].Style());
+    headerTitle.FontSize(14.0);
     headerLabels.Children().Append(headerTitle);
 
     Controls::TextBlock statusText;
     statusText.Text(FormatCacheSummary());
-    statusText.Opacity(0.75);
+    statusText.FontSize(12.0);
     statusText.TextWrapping(Xaml::TextWrapping::Wrap);
-    if (sampleTexts.size() > 1) statusText.Style(sampleTexts[1].Style());
-    else statusText.FontSize(12.0);
+    if (secondaryBrush) statusText.Foreground(secondaryBrush);
+    else statusText.Opacity(0.68);
     headerLabels.Children().Append(statusText);
 
     Controls::StackPanel headerRight;
     headerRight.Orientation(Controls::Orientation::Horizontal);
-    headerRight.Spacing(10.0);
+    headerRight.Spacing(8.0);
     headerRight.VerticalAlignment(Xaml::VerticalAlignment::Center);
-
-    Controls::Button expandBtn;
-    expandBtn.Content(winrt::box_value(L10n(L"展开选项 ▾", L"Options ▾")));
-    expandBtn.VerticalAlignment(Xaml::VerticalAlignment::Center);
 
     Controls::ToggleSwitch masterToggle;
     masterToggle.IsOn(cfg.enableInAppUiRewrite);
@@ -392,8 +461,27 @@ void MountSettingsCardOnGeneralPage(const Xaml::DependencyObject& generalPage) {
         }
     });
 
-    headerRight.Children().Append(expandBtn);
+    Controls::FontIcon chevronIcon;
+    chevronIcon.Glyph(L"\uE70D"); // ChevronDown
+    chevronIcon.FontSize(12.0);
+
+    Controls::Button expandBtn;
+    expandBtn.Content(chevronIcon);
+    expandBtn.Width(36.0);
+    expandBtn.Height(32.0);
+    expandBtn.Padding(Xaml::Thickness{0, 0, 0, 0});
+    expandBtn.BorderThickness(Xaml::Thickness{0, 0, 0, 0});
+    if (auto transparentBrush = LookupThemeBrush(L"SubtleFillColorTransparentBrush")) {
+        expandBtn.Background(transparentBrush);
+    } else {
+        expandBtn.Background(Media::SolidColorBrush{});
+    }
+    expandBtn.VerticalAlignment(Xaml::VerticalAlignment::Center);
+    Automation::AutomationProperties::SetName(
+        expandBtn, L10n(L"展开或收起 TitleScope 选项", L"Expand or collapse TitleScope options"));
+
     headerRight.Children().Append(masterToggle);
+    headerRight.Children().Append(expandBtn);
 
     Controls::Grid::SetColumn(headerLabels, 0);
     Controls::Grid::SetColumn(headerRight, 1);
@@ -405,90 +493,91 @@ void MountSettingsCardOnGeneralPage(const Xaml::DependencyObject& generalPage) {
     Controls::StackPanel detailPanel;
     detailPanel.Name(kDetailPanelName);
     detailPanel.Visibility(Xaml::Visibility::Collapsed);
-    detailPanel.Spacing(6.0);
-    detailPanel.Margin(Xaml::Thickness{0, 8, 0, 0});
+    detailPanel.Spacing(0.0);
 
-    // Wire expand/collapse button
+    // Wire expand/collapse chevron button
     auto weakDetail = winrt::make_weak(detailPanel);
     auto weakStatus = winrt::make_weak(statusText);
-    expandBtn.Click([weakDetail, weakStatus](const auto& sender, const auto&) {
+    auto weakChevron = winrt::make_weak(chevronIcon);
+    expandBtn.Click([weakDetail, weakStatus, weakChevron](const auto&, const auto&) {
         auto detail = weakDetail.get();
-        auto btn = sender.template try_as<Controls::Button>();
-        if (!detail || !btn) return;
+        if (!detail) return;
         bool opening = detail.Visibility() == Xaml::Visibility::Collapsed;
         detail.Visibility(opening ? Xaml::Visibility::Visible : Xaml::Visibility::Collapsed);
-        btn.Content(winrt::box_value(opening ? L10n(L"收起选项 ▴", L"Hide ▴")
-                                             : L10n(L"展开选项 ▾", L"Options ▾")));
+        if (auto icon = weakChevron.get()) {
+            icon.Glyph(opening ? L"\uE70E" : L"\uE70D"); // ChevronUp : ChevronDown
+        }
         if (auto st = weakStatus.get()) {
             st.Text(FormatCacheSummary());
         }
     });
 
     // Language whitelist toggles
-    detailPanel.Children().Append(MakeToggleRow(
+    AppendDetailRow(detailPanel, dividerBrush, MakeToggleRow(
         L10n(L"日语 (ja-JP)", L"Japanese (ja-JP)"),
         L10n(L"将罗马音或中文译名还原为日文原名（含假名/汉字与日区原艺名）",
              L"Restore romaji or translated titles/artists to original Japanese"),
-        cfg.allowJapanese, sampleTexts,
+        cfg.allowJapanese, secondaryBrush,
         [](bool v) { UpdateSettingAndReload([v](PluginSettings& s) { s.allowJapanese = v; }); }));
 
-    detailPanel.Children().Append(MakeToggleRow(
+    AppendDetailRow(detailPanel, dividerBrush, MakeToggleRow(
         L10n(L"欧美英文原名 (en-US)", L"English (en-US)"),
         L10n(L"将中文译名还原为欧美英文原名", L"Restore localized titles to original English"),
-        cfg.allowEnglish, sampleTexts,
+        cfg.allowEnglish, secondaryBrush,
         [](bool v) { UpdateSettingAndReload([v](PluginSettings& s) { s.allowEnglish = v; }); }));
 
-    detailPanel.Children().Append(MakeToggleRow(
+    AppendDetailRow(detailPanel, dividerBrush, MakeToggleRow(
         L10n(L"韩语 (ko-KR)", L"Korean (ko-KR)"),
         L10n(L"还原 K-Pop 韩文原名与韩区艺人名", L"Restore original Korean titles and artists"),
-        cfg.allowKorean, sampleTexts,
+        cfg.allowKorean, secondaryBrush,
         [](bool v) { UpdateSettingAndReload([v](PluginSettings& s) { s.allowKorean = v; }); }));
 
-    detailPanel.Children().Append(MakeToggleRow(
+    AppendDetailRow(detailPanel, dividerBrush, MakeToggleRow(
         L10n(L"中文 / 华语 (zh-Hans-CN)", L"Chinese (zh-Hans-CN)"),
         L10n(L"还原华语歌曲中文原名", L"Restore original Chinese titles"),
-        cfg.allowChinese, sampleTexts,
+        cfg.allowChinese, secondaryBrush,
         [](bool v) { UpdateSettingAndReload([v](PluginSettings& s) { s.allowChinese = v; }); }));
 
-    detailPanel.Children().Append(MakeToggleRow(
+    AppendDetailRow(detailPanel, dividerBrush, MakeToggleRow(
         L10n(L"其他非拉丁语系", L"Other non-Latin languages"),
         L10n(L"允许其他非拉丁语系原地区标题还原", L"Allow other non-Latin scripts"),
-        cfg.allowOtherNonLatin, sampleTexts,
+        cfg.allowOtherNonLatin, secondaryBrush,
         [](bool v) { UpdateSettingAndReload([v](PluginSettings& s) { s.allowOtherNonLatin = v; }); }));
 
     // Behavior toggles
-    detailPanel.Children().Append(MakeToggleRow(
+    AppendDetailRow(detailPanel, dividerBrush, MakeToggleRow(
         L10n(L"仅修正罗马音", L"Romaji only"),
         L10n(L"仅当标题/艺人从拉丁字母或中文译名还原为原语种时才改写",
              L"Only rewrite when script differs from localized romaji/translation"),
-        cfg.romajiOnly, sampleTexts,
+        cfg.romajiOnly, secondaryBrush,
         [](bool v) { UpdateSettingAndReload([v](PluginSettings& s) { s.romajiOnly = v; }); }));
 
-    detailPanel.Children().Append(MakeToggleRow(
+    AppendDetailRow(detailPanel, dividerBrush, MakeToggleRow(
         L10n(L"还原日语中文译名", L"Restore Japanese Kanji/Han titles"),
         L10n(L"还原简体中文译名（如「米津玄师」→「米津玄師」、「宝儿」→「BoA」）",
              L"Restore Simplified Chinese localized names to Japanese originals"),
-        cfg.restoreJapaneseHanTitles, sampleTexts,
+        cfg.restoreJapaneseHanTitles, secondaryBrush,
         [](bool v) { UpdateSettingAndReload([v](PluginSettings& s) { s.restoreJapaneseHanTitles = v; }); }));
 
-    detailPanel.Children().Append(MakeToggleRow(
+    AppendDetailRow(detailPanel, dividerBrush, MakeToggleRow(
         L10n(L"启用 Apple Music 网页目录 API", L"Use Apple Music Web Catalog API"),
         L10n(L"优先通过匿名 Token 获取精准 ISRC 与流派（推荐开启）",
              L"Use public web catalog API for ISRC & genre disambiguation"),
-        cfg.enableWebCatalogApi, sampleTexts,
+        cfg.enableWebCatalogApi, secondaryBrush,
         [](bool v) { UpdateSettingAndReload([v](PluginSettings& s) { s.enableWebCatalogApi = v; }); }));
 
-    detailPanel.Children().Append(MakeToggleRow(
-        L10n(L"输出诊断日志 (DebugView)", L"Enable debug logging (DebugView)"),
-        L10n(L"通过 OutputDebugString 输出详细解析日志，便于排查问题",
-             L"Emit detailed resolver logs via OutputDebugString"),
-        cfg.enableDebugLog, sampleTexts,
+    AppendDetailRow(detailPanel, dividerBrush, MakeToggleRow(
+        L10n(L"输出诊断日志", L"Enable debug logging"),
+        L10n(L"输出详细解析日志到 title-scope.log 与 DebugView，便于排查问题",
+             L"Write detailed resolver logs to title-scope.log and DebugView"),
+        cfg.enableDebugLog, secondaryBrush,
         [](bool v) { UpdateSettingAndReload([v](PluginSettings& s) { s.enableDebugLog = v; }); }));
 
     // Account Storefront row (ComboBox)
     {
         Controls::Grid sfRow;
-        sfRow.Margin(Xaml::Thickness{0, 6, 0, 4});
+        sfRow.Padding(Xaml::Thickness{16, 12, 16, 12});
+        sfRow.MinHeight(52.0);
         Controls::ColumnDefinition c0;
         c0.Width(Xaml::GridLength{1.0, Xaml::GridUnitType::Star});
         Controls::ColumnDefinition c1;
@@ -496,13 +585,27 @@ void MountSettingsCardOnGeneralPage(const Xaml::DependencyObject& generalPage) {
         sfRow.ColumnDefinitions().Append(c0);
         sfRow.ColumnDefinitions().Append(c1);
 
+        Controls::StackPanel sfLabels;
+        sfLabels.VerticalAlignment(Xaml::VerticalAlignment::Center);
+        sfLabels.Spacing(2.0);
+        sfLabels.Margin(Xaml::Thickness{0, 0, 16, 0});
+
         Controls::TextBlock sfLabel;
         sfLabel.Text(L10n(L"账号商店地区 (Storefront)", L"Account Storefront"));
-        sfLabel.VerticalAlignment(Xaml::VerticalAlignment::Center);
-        if (!sampleTexts.empty()) sfLabel.Style(sampleTexts[0].Style());
+        sfLabel.FontSize(14.0);
+        sfLabels.Children().Append(sfLabel);
+
+        Controls::TextBlock sfDesc;
+        sfDesc.Text(L10n(L"用于查询曲目原始元数据与 ISRC 的基础商店区域",
+                         L"Base Apple Music storefront used to look up track metadata & ISRC"));
+        sfDesc.FontSize(12.0);
+        sfDesc.TextWrapping(Xaml::TextWrapping::Wrap);
+        if (secondaryBrush) sfDesc.Foreground(secondaryBrush);
+        else sfDesc.Opacity(0.68);
+        sfLabels.Children().Append(sfDesc);
 
         Controls::ComboBox sfBox;
-        sfBox.Width(130.0);
+        sfBox.Width(120.0);
         sfBox.VerticalAlignment(Xaml::VerticalAlignment::Center);
         static const wchar_t* kStorefronts[] = {L"cn", L"hk", L"tw", L"us", L"jp", L"kr", L"gb"};
         int selectedIdx = 0;
@@ -522,17 +625,18 @@ void MountSettingsCardOnGeneralPage(const Xaml::DependencyObject& generalPage) {
             }
         });
 
-        Controls::Grid::SetColumn(sfLabel, 0);
+        Controls::Grid::SetColumn(sfLabels, 0);
         Controls::Grid::SetColumn(sfBox, 1);
-        sfRow.Children().Append(sfLabel);
+        sfRow.Children().Append(sfLabels);
         sfRow.Children().Append(sfBox);
-        detailPanel.Children().Append(sfRow);
+        AppendDetailRow(detailPanel, dividerBrush, sfRow);
     }
 
     // Clear cache row (Button)
     {
         Controls::Grid cacheRow;
-        cacheRow.Margin(Xaml::Thickness{0, 8, 0, 2});
+        cacheRow.Padding(Xaml::Thickness{16, 12, 16, 12});
+        cacheRow.MinHeight(52.0);
         Controls::ColumnDefinition c0;
         c0.Width(Xaml::GridLength{1.0, Xaml::GridUnitType::Star});
         Controls::ColumnDefinition c1;
@@ -540,12 +644,24 @@ void MountSettingsCardOnGeneralPage(const Xaml::DependencyObject& generalPage) {
         cacheRow.ColumnDefinitions().Append(c0);
         cacheRow.ColumnDefinitions().Append(c1);
 
+        Controls::StackPanel cacheLabels;
+        cacheLabels.VerticalAlignment(Xaml::VerticalAlignment::Center);
+        cacheLabels.Spacing(2.0);
+        cacheLabels.Margin(Xaml::Thickness{0, 0, 16, 0});
+
+        Controls::TextBlock cacheTitle;
+        cacheTitle.Text(L10n(L"本地缓存", L"Local Cache"));
+        cacheTitle.FontSize(14.0);
+        cacheLabels.Children().Append(cacheTitle);
+
         Controls::TextBlock cacheHint;
-        cacheHint.Text(L10n(L"清空本地标题/艺人/负缓存并重新解析", L"Clear all local title, artist, and negative caches"));
-        cacheHint.VerticalAlignment(Xaml::VerticalAlignment::Center);
-        cacheHint.Opacity(0.75);
+        cacheHint.Text(L10n(L"清空本地曲目、艺人、专辑及负缓存并重新解析",
+                            L"Clear all local track, artist, album, and negative caches"));
+        cacheHint.FontSize(12.0);
         cacheHint.TextWrapping(Xaml::TextWrapping::Wrap);
-        if (sampleTexts.size() > 1) cacheHint.Style(sampleTexts[1].Style());
+        if (secondaryBrush) cacheHint.Foreground(secondaryBrush);
+        else cacheHint.Opacity(0.68);
+        cacheLabels.Children().Append(cacheHint);
 
         Controls::Button clearBtn;
         clearBtn.Content(winrt::box_value(L10n(L"清空本地缓存", L"Clear Cache")));
@@ -558,16 +674,16 @@ void MountSettingsCardOnGeneralPage(const Xaml::DependencyObject& generalPage) {
             }
         });
 
-        Controls::Grid::SetColumn(cacheHint, 0);
+        Controls::Grid::SetColumn(cacheLabels, 0);
         Controls::Grid::SetColumn(clearBtn, 1);
-        cacheRow.Children().Append(cacheHint);
+        cacheRow.Children().Append(cacheLabels);
         cacheRow.Children().Append(clearBtn);
-        detailPanel.Children().Append(cacheRow);
+        AppendDetailRow(detailPanel, dividerBrush, cacheRow);
     }
 
     rootStack.Children().Append(detailPanel);
 
-    Controls::Border rootCard = MakeNativeCard(sampleBorder, kRootCardName, rootStack);
+    Controls::Border rootCard = MakeNativeCard(sampleCard, nativeSibling, kRootCardName, rootStack);
     targetPanel.Children().Append(rootCard);
     LogLine(L"[SettingsUI] 已在「常规 (General)」设置页挂载 TitleScope 原生设置卡片");
 }
