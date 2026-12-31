@@ -223,7 +223,7 @@ struct ScopeConfig {
     bool restoreJapaneseHanTitles = true;
     bool enableWebCatalogApi = true;
     bool preserveArtistAlbumDash = false;
-    bool enableDebugLog = true;
+    bool enableDebugLog = false;
     std::string accountStorefront = "cn";
 
     std::string NormalizedStorefront() const {

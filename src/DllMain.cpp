@@ -91,7 +91,7 @@ PluginSettings LoadPluginSettings() {
     s.restoreJapaneseHanTitles = ReadIniBool(path, L"restoreJapaneseHanTitles", true) != 0;
     s.enableWebCatalogApi = ReadIniBool(path, L"enableWebCatalogApi", true) != 0;
     s.preserveArtistAlbumDash = ReadIniBool(path, L"preserveArtistAlbumDash", false) != 0;
-    s.enableDebugLog = ReadIniBool(path, L"enableDebugLog", true) != 0;
+    s.enableDebugLog = ReadIniBool(path, L"enableDebugLog", false) != 0;
 
     wchar_t sf[32] = {};
     GetPrivateProfileStringW(kIniSection, L"accountStorefront", L"cn", sf, 32, path.c_str());
