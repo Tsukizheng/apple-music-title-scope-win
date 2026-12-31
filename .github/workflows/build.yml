@@ -1,0 +1,64 @@
+name: Build Windows x64
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build TitleScope (x64)
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download WinUI 3 metadata
+        run: ./scripts/Get-WinUIMetadata.ps1 -OutputDirectory "$env:RUNNER_TEMP/winui-meta"
+
+      - name: Configure CMake
+        run: |
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
+            -DWINUI_METADATA_DIR="$env:RUNNER_TEMP/winui-meta"
+
+      - name: Build Release
+        run: cmake --build build --config Release --parallel
+
+      - name: Package Release ZIP
+        run: |
+          $stage = "$env:RUNNER_TEMP/TitleScope-Win-x64"
+          New-Item -ItemType Directory -Path "$stage/scripts" -Force | Out-Null
+          Copy-Item "build/Release/title-scope.dll" "$stage/"
+          Copy-Item "build/Release/title-scope-loader.exe" "$stage/"
+          Copy-Item "Install.cmd" "$stage/"
+          Copy-Item "Uninstall.cmd" "$stage/"
+          Copy-Item "scripts/Install.ps1" "$stage/scripts/"
+          Copy-Item "scripts/Uninstall.ps1" "$stage/scripts/"
+          Copy-Item "README.md" "$stage/"
+          Compress-Archive -Path "$stage/*" -DestinationPath "TitleScope-Win-x64.zip" -Force
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TitleScope-Win-x64
+          path: TitleScope-Win-x64.zip
+          if-no-files-found: error
+
+      - name: Publish GitHub Release on Tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: TitleScope-Win-x64.zip
+          generate_release_notes: true

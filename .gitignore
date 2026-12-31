@@ -1,0 +1,12 @@
+build/
+out/
+dist/
+winui-metadata/
+.vs/
+*.user
+*.suo
+*.pdb
+*.obj
+*.exe
+*.dll
+*.zip
