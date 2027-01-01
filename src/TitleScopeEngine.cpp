@@ -1884,19 +1884,22 @@ std::optional<CatalogSong> SelectBestCandidate(
         const auto& c = candidates[i];
         int score = 0;
         int posSignals = 0;
+        bool titleMatched = false;
         bool artistMatched = false;
         bool albumOrDurMatched = false;
 
         std::wstring cTitle = NormalizeComparableW(c.title);
         std::wstring cArtist = NormalizeComparableW(c.artist);
         std::wstring cAlbum = NormalizeComparableW(StripAlbumSuffix(c.album));
+        bool cTitleCjk = ScopeConfig::ContainsCjkKanaOrHangul(c.title);
+        bool cArtistCjk = ScopeConfig::ContainsCjkKanaOrHangul(c.artist);
 
         if (!nTitle.empty() && cTitle == nTitle) {
-            score += 60; posSignals++;
+            score += 60; posSignals++; titleMatched = true;
         } else if (!nTitle.empty() && !cTitle.empty() &&
                    (cTitle.find(nTitle) != std::wstring::npos || nTitle.find(cTitle) != std::wstring::npos)) {
-            score += 35; posSignals++;
-        } else if (tCjk != ScopeConfig::ContainsCjkKanaOrHangul(c.title)) {
+            score += 35; posSignals++; titleMatched = true;
+        } else if (tCjk != cTitleCjk) {
             score += 0;
         } else {
             score -= 30;
@@ -1907,10 +1910,11 @@ std::optional<CatalogSong> SelectBestCandidate(
                 score += 45; posSignals++; artistMatched = true;
             } else if (cArtist.find(nArtist) != std::wstring::npos || nArtist.find(cArtist) != std::wstring::npos) {
                 score += 25; posSignals++; artistMatched = true;
-            } else if (allowCrossScriptArtist && aCjk != ScopeConfig::ContainsCjkKanaOrHangul(c.artist)) {
+            } else if (allowCrossScriptArtist && aCjk != cArtistCjk) {
                 score += 0;
             } else {
-                score -= 25;
+                // Same script family (e.g. both CJK/Kana or both Latin) but completely different artist -> reject cover/wrong track
+                continue;
             }
         }
 
@@ -1925,7 +1929,12 @@ std::optional<CatalogSong> SelectBestCandidate(
             int64_t diff = std::llabs(durationMs - c.durationMs);
             if (diff <= 2500) { score += 35; posSignals++; albumOrDurMatched = true; }
             else if (diff <= 5000) { score += 18; posSignals++; albumOrDurMatched = true; }
-            else if (diff >= 20000) { score -= 20; }
+            else if (diff >= 15000) { continue; }
+        }
+
+        // Never match an unrelated song purely on artist name when title doesn't match and neither album nor duration confirms it
+        if (!titleMatched && !albumOrDurMatched) {
+            continue;
         }
 
         if (!nArtist.empty() && !artistMatched && !albumOrDurMatched) {
@@ -3836,7 +3845,7 @@ HRESULT HandleGetterHook(int slotIdx, void* pThis, HSTRING* outVal) {
             std::wstring idKey = IsAllDigitsAscii(desc.adamId) ? (L"id:" + Utf8ToWide(desc.adamId)) : L"";
             if (!idKey.empty() && g_cache.TryGet(idKey, cached)) {
                 hit = true;
-            } else if (!rawTitle.empty() && g_cache.TryGetByTitleArtist(rawTitle, rawArtist, cached)) {
+            } else if (!rawTitle.empty() && !rawArtist.empty() && g_cache.TryGetByTitleArtist(rawTitle, rawArtist, cached)) {
                 hit = true;
             }
 
@@ -3856,7 +3865,7 @@ HRESULT HandleGetterHook(int slotIdx, void* pThis, HSTRING* outVal) {
                     if (!cached.title.empty()) g_lastAppliedTitle = cached.title;
                     if (!cached.artist.empty()) g_lastAppliedArtist = cached.artist;
                 }
-            } else if (!rawTitle.empty()) {
+            } else if (!rawTitle.empty() && (IsAllDigitsAscii(desc.adamId) || !rawArtist.empty())) {
                 UiResolveJob job;
                 if (IsAllDigitsAscii(desc.adamId)) {
                     job.kind = UiJobKind::SongByAdamId;
@@ -3900,7 +3909,7 @@ HRESULT HandleGetterHook(int slotIdx, void* pThis, HSTRING* outVal) {
 
             if (!idKey.empty() && g_cache.TryGet(idKey, cached)) {
                 hit = true;
-            } else if (g_cache.TryGetByTitleArtist(origText, rawArtist, cached)) {
+            } else if (!rawArtist.empty() && g_cache.TryGetByTitleArtist(origText, rawArtist, cached)) {
                 hit = true;
             } else if (rawArtists.size() > 1 && g_cache.TryGetByTitleArtist(origText, rawArtists[0], cached)) {
                 hit = true;
@@ -3930,24 +3939,29 @@ HRESULT HandleGetterHook(int slotIdx, void* pThis, HSTRING* outVal) {
                     }
                 }
             } else {
-                UiResolveJob job;
-                if (IsAllDigitsAscii(desc.adamId)) {
-                    job.kind = UiJobKind::SongByAdamId;
-                    job.cacheKey = idKey;
-                    job.adamId = desc.adamId;
-                } else {
-                    job.kind = UiJobKind::SongByText;
-                    job.cacheKey = ToLowerW(TrimW(origText)) + L"|" + ToLowerW(TrimW(rawArtist)) + L"|";
+                bool hasCatalogId = IsAllDigitsAscii(desc.adamId);
+                // Do not blind-search pure local files (!hasCloud) or non-catalog tracks without artist info
+                // (prevents user-uploaded iTunes library tracks from matching unrelated covers)
+                if (hasCatalogId || (desc.hasCloud && !rawArtist.empty())) {
+                    UiResolveJob job;
+                    if (hasCatalogId) {
+                        job.kind = UiJobKind::SongByAdamId;
+                        job.cacheKey = idKey;
+                        job.adamId = desc.adamId;
+                    } else {
+                        job.kind = UiJobKind::SongByText;
+                        job.cacheKey = ToLowerW(TrimW(origText)) + L"|" + ToLowerW(TrimW(rawArtist)) + L"|";
+                    }
+                    job.rawTitle = origText;
+                    job.rawArtist = rawArtist;
+                    job.rawArtists = std::move(rawArtists);
+                    job.rawAlbum = std::move(rawAlbum);
+                    job.notifyIdentity = GetComIdentity(pThis);
+                    job.notifyVecIdentities = std::move(vecIds);
+                    job.notifyLinkIdentities = std::move(linkIds);
+                    job.notifyProps = {L"Title", L"SubtitleLinks", L"TertiaryLinks", L""};
+                    EnqueueResolveJob(std::move(job), /*highPriority=*/false);
                 }
-                job.rawTitle = origText;
-                job.rawArtist = rawArtist;
-                job.rawArtists = std::move(rawArtists);
-                job.rawAlbum = std::move(rawAlbum);
-                job.notifyIdentity = GetComIdentity(pThis);
-                job.notifyVecIdentities = std::move(vecIds);
-                job.notifyLinkIdentities = std::move(linkIds);
-                job.notifyProps = {L"Title", L"SubtitleLinks", L"TertiaryLinks", L""};
-                EnqueueResolveJob(std::move(job), /*highPriority=*/false);
             }
         } else if (shortCls == L"AlbumDetailHeaderLockup" || shortCls == L"SquareLockup" ||
                    shortCls == L"TallArtworkPosterLockup" || shortCls == L"SquareArtworkPosterLockup" ||
