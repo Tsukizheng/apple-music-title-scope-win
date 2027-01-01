@@ -3940,9 +3940,9 @@ HRESULT HandleGetterHook(int slotIdx, void* pThis, HSTRING* outVal) {
                 }
             } else {
                 bool hasCatalogId = IsAllDigitsAscii(desc.adamId);
-                // Do not blind-search pure local files (!hasCloud) or non-catalog tracks without artist info
+                // Do not blind-search non-catalog tracks without artist info
                 // (prevents user-uploaded iTunes library tracks from matching unrelated covers)
-                if (hasCatalogId || (desc.hasCloud && !rawArtist.empty())) {
+                if (hasCatalogId || !rawArtist.empty()) {
                     UiResolveJob job;
                     if (hasCatalogId) {
                         job.kind = UiJobKind::SongByAdamId;
