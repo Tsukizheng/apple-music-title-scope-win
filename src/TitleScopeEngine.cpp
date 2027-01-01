@@ -1876,6 +1876,23 @@ static bool IsKaraokeOrOrgelTitle(const std::wstring& s) {
            low.find(L"ガイドメロディ") != std::wstring::npos;
 }
 
+static bool HasExtraVersionSuffix(const std::wstring& origTitle, const std::wstring& candTitle) {
+    std::wstring lowOrig = ToLowerW(origTitle);
+    std::wstring lowCand = ToLowerW(candTitle);
+    static const wchar_t* kVersionMarkers[] = {
+        L"tour", L"live", L"ライブ", L"replica", L"remix", L"acoustic",
+        L"instrumental", L"off vocal", L"first take", L"re-recorded",
+        L"remaster", L"unplugged", L"orchestra", L"piano ver", L"tv size",
+        L"short ver", L"movie ver", L"game ver", L"edit)", L"ver.)", L"version)"
+    };
+    for (const wchar_t* m : kVersionMarkers) {
+        if (lowCand.find(m) != std::wstring::npos && lowOrig.find(m) == std::wstring::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
 std::optional<CatalogSong> SelectBestCandidate(
     const std::wstring& title, const std::wstring& artist, const std::wstring& album, int64_t durationMs,
     const std::vector<CatalogSong>& candidates, bool allowCrossScriptArtist = true) {
@@ -1893,6 +1910,9 @@ std::optional<CatalogSong> SelectBestCandidate(
     for (size_t i = 0; i < candidates.size(); i++) {
         const auto& c = candidates[i];
         if (!origIsKaraoke && IsKaraokeOrOrgelTitle(c.title)) {
+            continue;
+        }
+        if (HasExtraVersionSuffix(title, c.title)) {
             continue;
         }
         int score = 0;
@@ -2212,6 +2232,15 @@ std::optional<ResolvedAlias> ResolveFromAccountSong(
     alias.album = localized->album;
     alias.trackId = localized->trackId;
     alias.isrc = !localized->isrc.empty() ? localized->isrc : accountSong.isrc;
+
+    // Never mutate an already-Japanese title (contains Kana) or append unrequested version qualifiers
+    // (e.g. TOUR / LIVE / replica) when probing primarily to restore an artist name.
+    if (HasExtraVersionSuffix(title, alias.title)) {
+        alias.title = title;
+        alias.album.clear();
+    } else if (ScopeConfig::IsJapaneseLanguage(targetLang) && ScopeConfig::ContainsKana(title)) {
+        alias.title = title;
+    }
 
     if (!IsAliasAcceptable(alias, title, artist, cfg)) {
         LogDebug(L"[过滤] 别名未通过校验: " + alias.title + L" - " + alias.artist);
