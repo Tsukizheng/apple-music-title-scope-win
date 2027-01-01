@@ -1867,6 +1867,15 @@ std::wstring StripAlbumSuffix(const std::wstring& s) {
     return t;
 }
 
+static bool IsKaraokeOrOrgelTitle(const std::wstring& s) {
+    std::wstring low = ToLowerW(s);
+    return low.find(L"カラオケ") != std::wstring::npos ||
+           low.find(L"原曲歌手") != std::wstring::npos ||
+           low.find(L"オルゴール") != std::wstring::npos ||
+           low.find(L"karaoke") != std::wstring::npos ||
+           low.find(L"ガイドメロディ") != std::wstring::npos;
+}
+
 std::optional<CatalogSong> SelectBestCandidate(
     const std::wstring& title, const std::wstring& artist, const std::wstring& album, int64_t durationMs,
     const std::vector<CatalogSong>& candidates, bool allowCrossScriptArtist = true) {
@@ -1876,12 +1885,16 @@ std::optional<CatalogSong> SelectBestCandidate(
     std::wstring nAlbum = NormalizeComparableW(StripAlbumSuffix(album));
     bool tCjk = ScopeConfig::ContainsCjkKanaOrHangul(title);
     bool aCjk = ScopeConfig::ContainsCjkKanaOrHangul(artist);
+    bool origIsKaraoke = IsKaraokeOrOrgelTitle(title);
 
     int bestScore = -9999;
     const CatalogSong* best = nullptr;
 
     for (size_t i = 0; i < candidates.size(); i++) {
         const auto& c = candidates[i];
+        if (!origIsKaraoke && IsKaraokeOrOrgelTitle(c.title)) {
+            continue;
+        }
         int score = 0;
         int posSignals = 0;
         bool titleMatched = false;
@@ -2468,6 +2481,29 @@ HRESULT STDMETHODCALLTYPE Hooked_Smtc2_UpdateTimeline(void* pThis, void* timelin
     return Original_Smtc2_UpdateTimeline(pThis, timelineProps);
 }
 
+std::mutex g_uploadedMutex;
+std::unordered_set<std::wstring> g_uploadedTrackKeys;
+
+std::wstring MakeUploadedTrackKey(const std::wstring& title, const std::wstring& artist) {
+    return ToLowerW(TrimW(title)) + L"|" + ToLowerW(TrimW(artist));
+}
+
+void RememberUserUploadedTrack(const std::wstring& title, const std::wstring& artist) {
+    std::wstring t = TrimW(title);
+    if (t.empty()) return;
+    std::lock_guard<std::mutex> lock(g_uploadedMutex);
+    g_uploadedTrackKeys.insert(MakeUploadedTrackKey(t, artist));
+}
+
+bool IsUserUploadedTrack(const std::wstring& title, const std::wstring& artist) {
+    std::wstring t = TrimW(title);
+    if (t.empty()) return false;
+    std::lock_guard<std::mutex> lock(g_uploadedMutex);
+    if (g_uploadedTrackKeys.count(MakeUploadedTrackKey(t, artist)) > 0) return true;
+    if (!artist.empty() && g_uploadedTrackKeys.count(MakeUploadedTrackKey(t, L"")) > 0) return true;
+    return false;
+}
+
 HRESULT STDMETHODCALLTYPE Hooked_DisplayUpdater_Update(void* pThis) {
     if (t_inOurUpdate || g_unloading.load()) {
         return Original_DisplayUpdater_Update(pThis);
@@ -2480,6 +2516,11 @@ HRESULT STDMETHODCALLTYPE Hooked_DisplayUpdater_Update(void* pThis) {
 
     ParsedSmtcTrack parsed = ParseAppleMusicFields(rawTitle, rawArtist, rawAlbum);
     if (IsIdlePlaceholder(parsed)) {
+        return Original_DisplayUpdater_Update(pThis);
+    }
+
+    // If UI already identified this track as user-uploaded/local (non-Apple-Music catalog), never rewrite SMTC
+    if (IsUserUploadedTrack(parsed.cleanTitle, parsed.cleanArtist)) {
         return Original_DisplayUpdater_Update(pThis);
     }
 
@@ -2642,6 +2683,10 @@ static const GUID IID_ITitledComponent = {
 // AMP.Services.CommonModels.ILockup [9fe979c2-14fe-57af-af3a-5a23505f16ff]
 static const GUID IID_ILockup = {
     0x9fe979c2, 0x14fe, 0x57af, {0xaf, 0x3a, 0x5a, 0x23, 0x50, 0x5f, 0x16, 0xff}
+};
+// AMP.Services.CommonModels.IItemStatusProvider [5e8d6c28-32b3-525b-8c3d-d4c4bc65bb5e]
+static const GUID IID_IItemStatusProvider = {
+    0x5e8d6c28, 0x32b3, 0x525b, {0x8c, 0x3d, 0xd4, 0xc4, 0xbc, 0x65, 0xbb, 0x5e}
 };
 // AMP.Services.CommonModels.ITrackLockup [f455522c-6129-530a-8c00-adb0b031e0f6]
 static const GUID IID_ITrackLockup = {
@@ -2807,7 +2852,12 @@ void* GetComIdentity(void* obj) {
 
 struct DescriptorInfo {
     std::string adamId;
-    bool hasCloud = false;
+    bool hasCloudCatalog = false;
+    bool hasCloudLibrary = false;
+    bool hasLocalLibrary = false;
+    bool isSubscription = false;
+    bool dontAllowShowInAppleMusic = false;
+    bool isUserUploadedOrLocal = false;
     bool isAlbum = false;
     bool isArtist = false;
 };
@@ -2817,51 +2867,80 @@ std::atomic<bool> g_descProbeLogged{false};
 DescriptorInfo ReadDescriptor(void* obj) {
     DescriptorInfo info;
     if (!obj) return info;
-    void* driven = nullptr;
-    if (FAILED(reinterpret_cast<IUnknown*>(obj)->QueryInterface(IID_IContentDescriptorDriven, &driven)) || !driven) {
-        return info;
-    }
-    using GetObjFn = HRESULT(STDMETHODCALLTYPE*)(void*, void**);
-    void* desc = nullptr;
-    if (SUCCEEDED(GetVtableMethod<GetObjFn>(driven, 6)(driven, &desc)) && desc) {
-        void* idesc = nullptr;
-        if (SUCCEEDED(reinterpret_cast<IUnknown*>(desc)->QueryInterface(IID_IContentDescriptor, &idesc)) && idesc) {
-            using GetBoolFn = HRESULT(STDMETHODCALLTYPE*)(void*, uint8_t*);
-            using GetHStrFn = HRESULT(STDMETHODCALLTYPE*)(void*, HSTRING*);
-            uint8_t hc = 0, ia = 0, iar = 0;
-            GetVtableMethod<GetBoolFn>(idesc, 6)(idesc, &hc);
-            GetVtableMethod<GetBoolFn>(idesc, 11)(idesc, &ia);
-            GetVtableMethod<GetBoolFn>(idesc, 12)(idesc, &iar);
-            info.hasCloud = hc != 0;
-            info.isAlbum = ia != 0;
-            info.isArtist = iar != 0;
 
-            HSTRING hAdam = nullptr;
-            if (SUCCEEDED(GetVtableMethod<GetHStrFn>(idesc, 21)(idesc, &hAdam)) && hAdam) {
-                info.adamId = WideToUtf8(ConsumeHString(hAdam));
-            }
-            if (!IsAllDigitsAscii(info.adamId)) {
-                std::string canon;
-                HSTRING hCanon = nullptr;
-                if (SUCCEEDED(GetVtableMethod<GetHStrFn>(idesc, 22)(idesc, &hCanon)) && hCanon) {
-                    canon = WideToUtf8(ConsumeHString(hCanon));
+    using GetBoolFn = HRESULT(STDMETHODCALLTYPE*)(void*, uint8_t*);
+    using GetHStrFn = HRESULT(STDMETHODCALLTYPE*)(void*, HSTRING*);
+    using GetObjFn = HRESULT(STDMETHODCALLTYPE*)(void*, void**);
+
+    // Check IItemStatusProvider (implemented by NowPlayingItem and all TrackLockupBase types)
+    void* statusProv = nullptr;
+    if (SUCCEEDED(reinterpret_cast<IUnknown*>(obj)->QueryInterface(IID_IItemStatusProvider, &statusProv)) && statusProv) {
+        uint8_t isSub = 0, noShow = 0;
+        if (SUCCEEDED(GetVtableMethod<GetBoolFn>(statusProv, 21)(statusProv, &isSub))) {
+            info.isSubscription = isSub != 0;
+        }
+        if (SUCCEEDED(GetVtableMethod<GetBoolFn>(statusProv, 30)(statusProv, &noShow))) {
+            info.dontAllowShowInAppleMusic = noShow != 0;
+        }
+        reinterpret_cast<IUnknown*>(statusProv)->Release();
+    }
+
+    void* driven = nullptr;
+    if (SUCCEEDED(reinterpret_cast<IUnknown*>(obj)->QueryInterface(IID_IContentDescriptorDriven, &driven)) && driven) {
+        void* desc = nullptr;
+        if (SUCCEEDED(GetVtableMethod<GetObjFn>(driven, 6)(driven, &desc)) && desc) {
+            void* idesc = nullptr;
+            if (SUCCEEDED(reinterpret_cast<IUnknown*>(desc)->QueryInterface(IID_IContentDescriptor, &idesc)) && idesc) {
+                uint8_t hCat = 0, hCloudLib = 0, hLocalLib = 0, ia = 0, iar = 0;
+                GetVtableMethod<GetBoolFn>(idesc, 6)(idesc, &hCat);
+                GetVtableMethod<GetBoolFn>(idesc, 8)(idesc, &hCloudLib);
+                GetVtableMethod<GetBoolFn>(idesc, 9)(idesc, &hLocalLib);
+                GetVtableMethod<GetBoolFn>(idesc, 11)(idesc, &ia);
+                GetVtableMethod<GetBoolFn>(idesc, 12)(idesc, &iar);
+                info.hasCloudCatalog = hCat != 0;
+                info.hasCloudLibrary = hCloudLib != 0;
+                info.hasLocalLibrary = hLocalLib != 0;
+                info.isAlbum = ia != 0;
+                info.isArtist = iar != 0;
+
+                HSTRING hAdam = nullptr;
+                if (SUCCEEDED(GetVtableMethod<GetHStrFn>(idesc, 21)(idesc, &hAdam)) && hAdam) {
+                    info.adamId = WideToUtf8(ConsumeHString(hAdam));
                 }
-                if (IsAllDigitsAscii(canon)) {
-                    info.adamId = canon;
-                } else if (!info.adamId.empty() || !canon.empty()) {
-                    if (!g_descProbeLogged.exchange(true)) {
-                        LogDebug(L"[UI][DescProbe] class=" + ShortAmpClassName(GetRuntimeClassName(obj)) +
-                                 L" adamId=" + Utf8ToWide(info.adamId) +
-                                 L" canonicalId=" + Utf8ToWide(canon) +
-                                 L" hasCloud=" + std::to_wstring(info.hasCloud ? 1 : 0));
+                if (!IsAllDigitsAscii(info.adamId)) {
+                    std::string canon;
+                    HSTRING hCanon = nullptr;
+                    if (SUCCEEDED(GetVtableMethod<GetHStrFn>(idesc, 22)(idesc, &hCanon)) && hCanon) {
+                        canon = WideToUtf8(ConsumeHString(hCanon));
+                    }
+                    if (IsAllDigitsAscii(canon)) {
+                        info.adamId = canon;
+                    } else if (!info.adamId.empty() || !canon.empty()) {
+                        if (!g_descProbeLogged.exchange(true)) {
+                            LogDebug(L"[UI][DescProbe] class=" + ShortAmpClassName(GetRuntimeClassName(obj)) +
+                                     L" adamId=" + Utf8ToWide(info.adamId) +
+                                     L" canonicalId=" + Utf8ToWide(canon) +
+                                     L" cat=" + std::to_wstring(info.hasCloudCatalog ? 1 : 0) +
+                                     L" lib=" + std::to_wstring(info.hasCloudLibrary ? 1 : 0) +
+                                     L" loc=" + std::to_wstring(info.hasLocalLibrary ? 1 : 0) +
+                                     L" sub=" + std::to_wstring(info.isSubscription ? 1 : 0) +
+                                     L" noShow=" + std::to_wstring(info.dontAllowShowInAppleMusic ? 1 : 0));
+                        }
                     }
                 }
+                reinterpret_cast<IUnknown*>(idesc)->Release();
             }
-            reinterpret_cast<IUnknown*>(idesc)->Release();
+            reinterpret_cast<IUnknown*>(desc)->Release();
         }
-        reinterpret_cast<IUnknown*>(desc)->Release();
+        reinterpret_cast<IUnknown*>(driven)->Release();
     }
-    reinterpret_cast<IUnknown*>(driven)->Release();
+
+    bool hasNumericId = IsAllDigitsAscii(info.adamId);
+    info.isUserUploadedOrLocal =
+        !hasNumericId &&
+        !info.hasCloudCatalog &&
+        !info.isSubscription &&
+        (info.hasCloudLibrary || info.hasLocalLibrary || info.dontAllowShowInAppleMusic);
     return info;
 }
 
@@ -3840,6 +3919,12 @@ HRESULT HandleGetterHook(int slotIdx, void* pThis, HSTRING* outVal) {
             std::wstring rawTitle, rawArtist, rawAlbum;
             ReadNowPlayingRawFields(pThis, rawTitle, rawArtist, rawAlbum);
 
+            if (desc.isUserUploadedOrLocal) {
+                RememberUserUploadedTrack(rawTitle.empty() ? origText : rawTitle, rawArtist);
+                t_inUiHook = false;
+                return hr;
+            }
+
             ResolvedAlias cached;
             bool hit = false;
             std::wstring idKey = IsAllDigitsAscii(desc.adamId) ? (L"id:" + Utf8ToWide(desc.adamId)) : L"";
@@ -3906,6 +3991,19 @@ HRESULT HandleGetterHook(int slotIdx, void* pThis, HSTRING* outVal) {
             std::vector<std::wstring> rawArtists = ReadLockupAllArtists(pThis, &vecIds, &linkIds);
             std::wstring rawArtist = JoinArtistList(rawArtists);
             std::wstring rawAlbum = ReadLockupTertiaryAlbum(pThis, &vecIds, &linkIds);
+
+            if (desc.isUserUploadedOrLocal) {
+                if (!IsUserUploadedTrack(origText, rawArtist)) {
+                    RememberUserUploadedTrack(origText, rawArtist);
+                    LogDebug(L"[跳过] 用户自上传/本地曲目: " + origText +
+                             (rawArtist.empty() ? L"" : (L" - " + rawArtist)) +
+                             L" (cat=0 lib=" + std::to_wstring(desc.hasCloudLibrary ? 1 : 0) +
+                             L" loc=" + std::to_wstring(desc.hasLocalLibrary ? 1 : 0) +
+                             L" noShow=" + std::to_wstring(desc.dontAllowShowInAppleMusic ? 1 : 0) + L")");
+                }
+                t_inUiHook = false;
+                return hr;
+            }
 
             if (!idKey.empty() && g_cache.TryGet(idKey, cached)) {
                 hit = true;
