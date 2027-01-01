@@ -862,6 +862,7 @@ struct ResolvedAlias {
     std::wstring album;
     std::string trackId;
     std::string isrc;
+    bool isTextSearch = false;  // true = fuzzy title search, false = exact AdamId/ISRC lookup
 };
 
 struct TrackCache {
@@ -1170,7 +1171,8 @@ struct TrackCache {
                     << EscapeField(WideToUtf8(v.artist)) << '\t'
                     << EscapeField(WideToUtf8(v.album)) << '\t'
                     << EscapeField(v.trackId) << '\t'
-                    << EscapeField(v.isrc) << '\n';
+                    << EscapeField(v.isrc) << '\t'
+                    << (v.isTextSearch ? "search" : "exact") << '\n';
             }
             out.close();
             MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING);
@@ -1269,6 +1271,11 @@ struct TrackCache {
 
     void Put(const std::wstring& key, const ResolvedAlias& val) {
         std::lock_guard<std::mutex> lock(mtx);
+        auto it = tracks.find(key);
+        if (it != tracks.end() && !it->second.isTextSearch && val.isTextSearch) {
+            // Never downgrade an exact AdamId/ISRC entry with a fuzzy text-search result
+            return;
+        }
         tracks[key] = val;
         PersistLocked();
     }
@@ -2109,7 +2116,11 @@ std::optional<ResolvedAlias> ResolveOriginalTrack(
         return std::nullopt;
     }
 
-    return ResolveFromAccountSong(*accountSong, title, artist, knownArtistLang, cfg);
+    auto res = ResolveFromAccountSong(*accountSong, title, artist, knownArtistLang, cfg);
+    if (res) {
+        res->isTextSearch = true;
+    }
+    return res;
 }
 
 bool IsAllDigitsAscii(const std::string& s) {
@@ -4039,13 +4050,17 @@ HRESULT HandleGetterHook(int slotIdx, void* pThis, HSTRING* outVal) {
                 return hr;
             }
 
+            bool exactIdHit = false;
             if (!idKey.empty() && g_cache.TryGet(idKey, cached)) {
                 hit = true;
+                exactIdHit = !cached.isTextSearch;
             } else if (!rawArtist.empty() && g_cache.TryGetByTitleArtist(origText, rawArtist, cached)) {
                 hit = true;
             } else if (rawArtists.size() > 1 && g_cache.TryGetByTitleArtist(origText, rawArtists[0], cached)) {
                 hit = true;
             }
+
+            bool needsExactUpgrade = hit && !exactIdHit && !idKey.empty() && cached.isTextSearch;
 
             if (hit && cfg.IsAliasAllowed(cached.language, cached.title, cached.artist)) {
                 if (!cached.title.empty() && cached.title != origText) {
@@ -4069,6 +4084,21 @@ HRESULT HandleGetterHook(int slotIdx, void* pThis, HSTRING* outVal) {
                     for (void* linkId : linkIds) {
                         if (linkId) PostPropertyChanged(linkId, {L"Title", L""});
                     }
+                }
+                if (needsExactUpgrade) {
+                    UiResolveJob job;
+                    job.kind = UiJobKind::SongByAdamId;
+                    job.cacheKey = idKey;
+                    job.adamId = desc.adamId;
+                    job.rawTitle = origText;
+                    job.rawArtist = rawArtist;
+                    job.rawArtists = std::move(rawArtists);
+                    job.rawAlbum = std::move(rawAlbum);
+                    job.notifyIdentity = GetComIdentity(pThis);
+                    job.notifyVecIdentities = std::move(vecIds);
+                    job.notifyLinkIdentities = std::move(linkIds);
+                    job.notifyProps = {L"Title", L"SubtitleLinks", L"TertiaryLinks", L""};
+                    EnqueueResolveJob(std::move(job), /*highPriority=*/false);
                 }
             } else {
                 bool hasCatalogId = IsAllDigitsAscii(desc.adamId);
