@@ -2067,7 +2067,7 @@ std::optional<ResolvedAlias> ResolveOriginalTrack(
         auto webCands = SearchWebCatalog(query, sf, webLang, 10);
         webRateLimited = t_lastSearchRateLimited;
         if (!webCands.empty()) {
-            accountSong = SelectBestCandidate(title, artist, album, durationMs, webCands, /*allowCrossScriptArtist=*/true);
+            accountSong = SelectBestCandidate(title, artist, album, durationMs, webCands, /*allowCrossScriptArtist=*/false);
         } else if (!webRateLimited && !artist.empty()) {
             webCands = SearchWebCatalog(title, sf, webLang, 10);
             accountSong = SelectBestCandidate(title, artist, album, durationMs, webCands, /*allowCrossScriptArtist=*/false);
@@ -2080,15 +2080,20 @@ std::optional<ResolvedAlias> ResolveOriginalTrack(
 
     if (!accountSong) {
         auto cands = SearchItunes(query, sf, itunesLang, 10);
+        bool usedCrossStorefront = false;
         if (cands.empty() && !t_lastSearchRateLimited && durationMs > 1000) {
             cands = SearchItunes(query, sf, "", 10);
             if (cands.empty() && !t_lastSearchRateLimited && !artist.empty()) cands = SearchItunes(title, sf, itunesLang, 10);
-            if (cands.empty() && !t_lastSearchRateLimited && sf != "us") cands = SearchItunes(query, "us", "en_us", 10);
+            if (cands.empty() && !t_lastSearchRateLimited && sf != "us") {
+                cands = SearchItunes(query, "us", "en_us", 10);
+                usedCrossStorefront = !cands.empty();
+            }
             if (cands.empty() && !t_lastSearchRateLimited && cfg.allowJapanese && sf != "jp") {
                 cands = SearchItunes(query, "jp", "ja_jp", 10);
+                usedCrossStorefront = !cands.empty();
             }
         }
-        accountSong = SelectBestCandidate(title, artist, album, durationMs, cands, /*allowCrossScriptArtist=*/true);
+        accountSong = SelectBestCandidate(title, artist, album, durationMs, cands, /*allowCrossScriptArtist=*/usedCrossStorefront);
         if (accountSong && cfg.enableWebCatalogApi && accountSong->isrc.empty()) {
             if (auto enriched = FetchWebCatalogSingle("/v1/catalog/" + sf + "/songs/" + accountSong->trackId + "?l=" + webLang)) {
                 if (!enriched->isrc.empty()) accountSong->isrc = enriched->isrc;
